@@ -216,5 +216,6 @@ async def run() -> None:
             raise
         except Exception:
             log.exception("update pass failed")
-        with contextlib.suppress(asyncio.TimeoutError):
-            await asyncio.wait_for(asyncio.Event().wait(), timeout=CHECK_S)
+        with contextlib.suppress(TimeoutError):
+            async with asyncio.timeout(CHECK_S):
+                await asyncio.Event().wait()

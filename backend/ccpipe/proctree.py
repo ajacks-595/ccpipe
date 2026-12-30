@@ -135,12 +135,22 @@ async def run_argv(argv: list[str], timeout: float, *, env: dict[str, str] | Non
     except OSError:
         return None
     try:
-        out, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout)
-    except asyncio.TimeoutError:
+        async with asyncio.timeout(timeout):
+            out, _ = await proc.communicate()
+    except TimeoutError:
         with contextlib.suppress(ProcessLookupError):
             proc.kill()
-        await proc.wait()
+        with contextlib.suppress(BaseException):
+            async with asyncio.timeout(1.0):
+                await proc.wait()
         return None
+    except BaseException:
+        with contextlib.suppress(ProcessLookupError):
+            proc.kill()
+        with contextlib.suppress(BaseException):
+            async with asyncio.timeout(1.0):
+                await proc.wait()
+        raise
     if check and proc.returncode != 0:
         return None
     return out.decode("utf-8", "replace")

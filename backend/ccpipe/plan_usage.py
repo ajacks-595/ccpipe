@@ -478,8 +478,9 @@ async def run() -> None:
         except Exception:
             log.exception("plan usage poll failed")
         _wake.clear()
-        with contextlib.suppress(asyncio.TimeoutError):
-            await asyncio.wait_for(_wake.wait(), timeout=TICK_S)
+        with contextlib.suppress(TimeoutError):
+            async with asyncio.timeout(TICK_S):
+                await _wake.wait()
 
 
 # ─── snapshot ─────────────────────────────────────────────────────────────

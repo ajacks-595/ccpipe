@@ -176,9 +176,9 @@ async def lifespan(app: FastAPI):
         sysstats.stop()
         for t in _background:
             t.cancel()
-        for t in _background:
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await t
+        with contextlib.suppress(TimeoutError):
+            async with asyncio.timeout(5.0):
+                await asyncio.gather(*_background, return_exceptions=True)
         # Stop an archive or restore cleanly: its thread would otherwise keep
         # this process from exiting until systemd kills it.
         with contextlib.suppress(Exception):

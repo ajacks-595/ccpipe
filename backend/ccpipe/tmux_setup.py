@@ -9,6 +9,7 @@ the backend starts — idempotent and harmless if the values are already set.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import os
 import shutil
@@ -36,7 +37,23 @@ async def _run_tmux(*args: str, capture: bool = True) -> tuple[int, str]:
         # This call may be the one that starts the server; see tmux_env().
         env=_tmux.tmux_env(),
     )
-    out, err = await proc.communicate()
+    try:
+        async with asyncio.timeout(5.0):
+            out, err = await proc.communicate()
+    except TimeoutError:
+        with contextlib.suppress(ProcessLookupError):
+            proc.kill()
+        with contextlib.suppress(BaseException):
+            async with asyncio.timeout(1.0):
+                await proc.wait()
+        return 1, "timeout"
+    except BaseException:
+        with contextlib.suppress(ProcessLookupError):
+            proc.kill()
+        with contextlib.suppress(BaseException):
+            async with asyncio.timeout(1.0):
+                await proc.wait()
+        raise
     blob = out if out is not None else err
     return proc.returncode or 0, (blob.decode(errors="replace").strip() if blob else "")
 

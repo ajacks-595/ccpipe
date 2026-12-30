@@ -20,6 +20,7 @@ The per-session and per-project work only happens while someone is looking
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import os
 import shutil
@@ -260,10 +261,9 @@ async def run() -> None:
         except Exception:
             log.exception("stats sample failed")
         _wake.clear()
-        try:
-            await asyncio.wait_for(_wake.wait(), timeout=SAMPLE_S)
-        except asyncio.TimeoutError:
-            pass
+        with contextlib.suppress(TimeoutError):
+            async with asyncio.timeout(SAMPLE_S):
+                await _wake.wait()
 
 
 def stop() -> None:
