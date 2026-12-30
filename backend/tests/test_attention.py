@@ -10,7 +10,7 @@ from ccpipe.paths import claude_project_dir
 
 from .test_claude_asks import QUESTION_SCREEN, RULE
 
-SEP = "\x1f"
+SEP = attention.tmux._FIELD_SEP
 SID = "0b6c1d1e-6f0e-4b7a-9c39-2f2c2b0e8f11"
 
 

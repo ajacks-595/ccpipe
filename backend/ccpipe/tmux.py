@@ -561,7 +561,8 @@ def safe_name(name: str) -> str:
 
 # ─── Picker details: active pane's cwd + title, screen previews ──────────
 
-_FIELD_SEP = "\x1f"
+# Tab is emitted verbatim across tmux 3.4/3.5a/3.6 (tmux 3.4/3.5a vis-escape \x1f to \037).
+_FIELD_SEP = "\t"
 # Control characters (C0 + DEL + C1) — never wanted in a title shown in the UI.
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
 
@@ -583,7 +584,7 @@ async def active_panes() -> dict[str, tuple[str, str]]:
     out = await _tmux_out("list-panes", "-a", "-F", fmt)
     result: dict[str, tuple[str, str]] = {}
     for line in (out or "").splitlines():
-        parts = line.split(_FIELD_SEP)
+        parts = line.split(_FIELD_SEP, 3)
         if len(parts) != 4 or parts[1] != "11" or parts[0] == CONTROL_SESSION_NAME:
             continue
         result[parts[0]] = (parts[2], _CTRL_RE.sub("", parts[3])[:200])
