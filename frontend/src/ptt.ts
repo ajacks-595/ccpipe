@@ -39,7 +39,13 @@ export function attachOptionSpacePtt(handlers: PttHandlers): PttDetach {
 
   const onKeyDown = (e: KeyboardEvent): void => {
     if (e.code === "AltLeft" || e.code === "AltRight") optDown = true;
+    else optDown = e.altKey;
     if (e.code === "Space") spaceDown = true;
+    if (held && e.code === "Space" && e.repeat) {
+      e.preventDefault();
+      e.stopPropagation();
+      return;
+    }
     if (!chord() || held || e.repeat) return;
     held = true;
     e.preventDefault();
@@ -62,10 +68,11 @@ export function attachOptionSpacePtt(handlers: PttHandlers): PttDetach {
   };
 
   const onBlur = (): void => {
-    if (held) {
-      held = false;
-      optDown = false;
-      spaceDown = false;
+    const wasHeld = held;
+    held = false;
+    optDown = false;
+    spaceDown = false;
+    if (wasHeld) {
       handlers.onHoldEnd();
     }
   };

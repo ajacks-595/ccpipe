@@ -111,15 +111,11 @@ _JSON_BRACKET_CAP = 64
 
 
 def _safe_json_loads(text: str):
-    """``json.loads`` with a cheap pre-screen for nesting depth.
-
-    Refuses input whose total open-bracket count exceeds
-    ``_JSON_BRACKET_CAP`` BEFORE handing the bytes to stdlib json,
-    which would otherwise recurse and trip ``RecursionError``.
-    """
-    if text.count("{") + text.count("[") > _JSON_BRACKET_CAP:
-        raise ValueError("json too deeply nested")
-    msg = json.loads(text)
+    """``json.loads`` guarded against deeply nested JSON without rejecting pasted code/JSON (CCPP-02)."""
+    try:
+        msg = json.loads(text)
+    except RecursionError as exc:
+        raise ValueError("json too deeply nested") from exc
     # Every client frame is a JSON object; anything else (a bare number,
     # a list, a string) is rejected here rather than crashing the caller's
     # msg.get() and tearing down the socket.
@@ -1866,7 +1862,7 @@ def _handle_client_text(text: str, pty_proc: PtyProcess,
     try:
         msg = _safe_json_loads(text)
     except (json.JSONDecodeError, ValueError):
-        _warn_limited("non-json", "non-JSON text frame: %r", text[:200])
+        _warn_limited("non-json", "non-JSON text frame (%d chars)", len(text))
         return
     match msg.get("type"):
         case "input":
