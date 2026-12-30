@@ -9,6 +9,7 @@
 // teardown and setup (notably on iOS during orientation changes).
 
 import { FRAME_MIC_PCM, TerminalSocket } from "./ws";
+import { loadMicProcessing } from "./display-prefs";
 
 export interface MicStreamerConfig {
   /** Whether the client-side VAD trips an automatic stop on sustained
@@ -27,6 +28,20 @@ export const DEFAULT_MIC_CONFIG: MicStreamerConfig = {
   silenceMs: 2500,
   maxRecordingSeconds: 60,
 };
+
+// Voice processing (echo cancellation, noise suppression, auto gain) is on
+// unless switched off for this device in Settings → voice input. With any
+// of it on, Firefox for Android treats the mic as a phone call: Gecko runs
+// the audio graph with CUBEB_DEVICE_PREF_VOICE and calls
+// SetCommunicationAudioModeOn (dom/media/GraphDriver.cpp, the
+// AudioCallbackDriver constructor; AudioInputProcessing::IsVoiceInput), so
+// each recording switches Android into call mode and each stop switches it
+// back. A start racing that switch may be what leaves every AudioContext
+// suspended ("MicBlocked: ctx suspended after 5 s (fresh too)", three of
+// four within 4 s of the last stop, 2026-11-03). Turning it off avoids call
+// mode, but on that phone Claude then heard dictation badly (no auto gain),
+// so it stays a per-device choice. The mic_stop journal line shows each
+// recording's level for comparing the two.
 
 export class MicStreamer {
   private ctx: AudioContext | null = null;
@@ -69,6 +84,11 @@ export class MicStreamer {
    * mic_stop so the backend can release /voice's PTT after drain. */
   onSilence: (() => void) | null = null;
 
+
+  /** Called with (name, detail) when starting was slow or needed a retry:
+   * main.ts sends it to the server's journal (as mic_error, logged only). */
+  onDiag: ((name: string, detail: string) => void) | null = null;
+
   constructor(private readonly socket: TerminalSocket) {}
 
   /** Apply new VAD / max-record settings. Safe to call at any time;
@@ -108,9 +128,76 @@ export class MicStreamer {
     return this.analyser;
   }
 
+  // An AudioContext only starts if it's created or resumed from inside a
+  // user-input handler. start() runs after several awaits (the /voice
+  // trigger, getUserMedia), and Firefox on Android left a context created
+  // there suspended for good: the mic opened, but no audio was processed
+  // (2026-11-03; ctx "suspended", 0 frames). So the mic buttons call prime()
+  // synchronously in their tap / press / keydown handler.
+  //
+  // And it's ONE context for this streamer's life, suspended between
+  // recordings, not one per recording: a fresh context had to pass
+  // Firefox's autoplay check every time and sometimes didn't, even in a
+  // tap ("audio context suspended (a fresh one too)"), and closing the old
+  // one held the streamer in "stopping" — where prime() used to bail — so a
+  // quick second tap started its contexts outside the gesture. A context
+  // that has run once resumes freely.
+  private audio: AudioContext | null = null;
+  private workletReady: Promise<void> | null = null;
+  private idleTimer: number | null = null;
+  private lastPrimeAt = 0;
+  private lastStopAt = 0;
+
+  /** Create or wake the AudioContext. Call synchronously from the user's
+   * gesture, before anything async. A no-op while recording. */
+  prime(): void {
+    if (this.state === "running" || this.state === "starting") return;
+    try {
+      if (!this.audio || this.audio.state === "closed") this._newAudio();
+      void this.audio!.resume().catch(() => {});
+      this.lastPrimeAt = performance.now();
+    } catch {
+      this.audio = null;
+      return;
+    }
+    // Primed but never used (a cancelled press): don't leave it running.
+    if (this.idleTimer !== null) clearTimeout(this.idleTimer);
+    this.idleTimer = window.setTimeout(() => this.unprime(), 30_000);
+  }
+
+  /** Let a primed context idle again (e.g. a cancelled press). */
+  unprime(): void {
+    if (this.idleTimer !== null) { clearTimeout(this.idleTimer); this.idleTimer = null; }
+    if (this.state === "idle") void this.audio?.suspend().catch(() => {});
+  }
+
+  /** Stop and release everything, the context included (session closed). */
+  dispose(): void {
+    void this.stop().then(() => {
+      if (this.idleTimer !== null) { clearTimeout(this.idleTimer); this.idleTimer = null; }
+      const ctx = this.audio;
+      this.audio = null;
+      this.workletReady = null;
+      if (ctx && ctx.state !== "closed") void ctx.close().catch(() => {});
+    });
+  }
+
+  private _newAudio(): AudioContext {
+    const old = this.audio;
+    if (old && old.state !== "closed") void old.close().catch(() => {});
+    this.audio = new AudioContext();
+    this.workletReady = null;
+    return this.audio;
+  }
+
+  /** Start recording. Rejects if the mic can't start, so the caller can
+   * unwind /voice and say so; the serialising chain itself never breaks.
+   * (It used to resolve regardless, which left the UI "recording" with
+   * nothing captured.) */
   start(): Promise<void> {
-    this.pending = this.pending.then(() => this._start()).catch(() => {});
-    return this.pending;
+    const run = this.pending.then(() => this._start());
+    this.pending = run.catch(() => {});
+    return run;
   }
 
   stop(): Promise<void> {
@@ -121,17 +208,61 @@ export class MicStreamer {
   private async _start(): Promise<void> {
     if (this.state === "running" || this.state === "starting") return;
     this.state = "starting";
+    const processing = loadMicProcessing();
     try {
       this.stream = await navigator.mediaDevices.getUserMedia({
         audio: {
           channelCount: 1,
-          echoCancellation: true,
-          noiseSuppression: true,
-          autoGainControl: true,
+          echoCancellation: processing,
+          noiseSuppression: processing,
+          autoGainControl: processing,
         },
       });
-      this.ctx = new AudioContext();
-      await this.ctx.audioWorklet.addModule("/mic-worklet.js");
+      // The context prime() woke normally runs already. If not, keep asking
+      // for a while: on Android the first start after the phone's audio has
+      // idled can take well over half a second (the mic opening switches it
+      // to call mode), and giving up at 0.6 s failed taps that were fine
+      // (2026-11-03). Failing that, a fresh context. How long it took is
+      // reported when it was slow (onDiag), so the cause stays measurable.
+      const runs = async (ctx: AudioContext, ms: number): Promise<number | null> => {
+        const t0 = performance.now();
+        const deadline = t0 + ms;
+        while ((ctx.state as AudioContextState) !== "running") {
+          if (performance.now() >= deadline) return null;
+          void ctx.resume().catch(() => {});
+          await new Promise((r) => setTimeout(r, 100));
+        }
+        return Math.round(performance.now() - t0);
+      };
+      const wasState = this.audio?.state ?? "none";
+      const sincePrime = this.lastPrimeAt ? Math.round(performance.now() - this.lastPrimeAt) : -1;
+      const sinceStop = this.lastStopAt ? `${Math.round(performance.now() - this.lastStopAt)}ms` : "never";
+      const tail = `last stop ${sinceStop} ago; proc ${processing ? "on" : "off"}`;
+      let ctx = this.audio && this.audio.state !== "closed" ? this.audio : this._newAudio();
+      let took = await runs(ctx, 3000);
+      let fresh = false;
+      if (took === null) {
+        ctx = this._newAudio();
+        fresh = true;
+        took = await runs(ctx, 2000);
+        if (took === null) {
+          const act = (navigator as Navigator & { userActivation?: { isActive: boolean; hasBeenActive: boolean } }).userActivation;
+          const err = new Error(`ctx ${ctx.state} after 5 s (fresh too); was ${wasState}; primed ${sincePrime}ms ago; `
+            + `activation ${act ? `${act.isActive ? 1 : 0}/${act.hasBeenActive ? 1 : 0}` : "?"}; ${document.visibilityState}; ${tail}`);
+          err.name = "MicBlocked";
+          throw err;
+        }
+      }
+      if (took > 300 || fresh) {
+        this.onDiag?.("MicSlowStart", `ctx running after ${took}ms${fresh ? " (fresh)" : ""}; was ${wasState}; primed ${sincePrime}ms ago; ${tail}`);
+      }
+      this.ctx = ctx;
+      if (this.idleTimer !== null) { clearTimeout(this.idleTimer); this.idleTimer = null; }
+      if (!this.workletReady) {
+        this.workletReady = ctx.audioWorklet.addModule("/mic-worklet.js");
+        this.workletReady.catch(() => { this.workletReady = null; });
+      }
+      await this.workletReady;
       this.source = this.ctx.createMediaStreamSource(this.stream);
 
       // Tap-off for visualisation. fftSize 512 gives a smooth scope at
@@ -243,12 +374,19 @@ export class MicStreamer {
     this._stopVad();
     this._clearMaxRecordTimer();
     await this._teardown();
+    this.lastStopAt = performance.now();
     this.state = "idle";
   }
 
   private async _teardown(): Promise<void> {
     try { this.source?.disconnect(); } catch {}
     try { this.analyser?.disconnect(); } catch {}
+    if (this.node) {
+      // End the processor (mic-worklet.js): the context outlives this
+      // recording, and a processor left running is never released.
+      this.node.port.onmessage = null;
+      try { this.node.port.postMessage("stop"); } catch {}
+    }
     try { this.node?.disconnect(); } catch {}
     this.source = null;
     this.analyser = null;
@@ -257,10 +395,8 @@ export class MicStreamer {
       for (const t of this.stream.getTracks()) t.stop();
       this.stream = null;
     }
-    const ctx = this.ctx;
+    // Keep the context (see prime()); just let it idle.
     this.ctx = null;
-    if (ctx && ctx.state !== "closed") {
-      try { await ctx.close(); } catch {}
-    }
+    if (this.audio && this.audio.state === "running") void this.audio.suspend().catch(() => {});
   }
 }

@@ -13,12 +13,23 @@
 // to the helpers it needs.
 
 import { getMicConfig, type MicConfig, setMicConfig } from "./api";
-import { changeCredentials, logout as apiLogout } from "./auth";
+import { buildPasskeySection, SIGNIN_CHANGED } from "./settings-passkeys";
+import { changeCredentials, logout as apiLogout, logoutEverywhere } from "./auth";
+import { disablePush } from "./push";
+import { CURSOR_COLORS } from "./terminal-cursor";
+import { TERMINAL_FONTS } from "./terminal-fonts";
+import { onUpdateChange, pendingUpdate } from "./update";
+import { silence } from "./silence";
+import { buildArchiveSection, buildSessionsSection, buildStatsSection } from "./settings-sessions";
+import { buildNotifySection } from "./settings-notify";
+import { deviceClass, isIPad, isMobileLayout, isStandalone, safeAreaInsets, titlebarArea } from "./mobile";
 import {
   DEFAULT_PREFS,
   DisplayPrefs,
   loadDisplayPrefs,
+  loadMicProcessing,
   saveDisplayPrefs,
+  saveMicProcessing,
 } from "./display-prefs";
 
 const ICONS = {
@@ -29,14 +40,43 @@ const ICONS = {
 
 const VERSION = "0.1.0";
 
-type TabId = "display" | "voice" | "account";
+/** Recursively strip <script> child elements and any attribute whose
+ * name starts with "on" from an SVG element tree.
+ *
+ * SVG that ends up in the live DOM via DOM operations (appendChild /
+ * importNode) honours <script> (executes the script on insertion)
+ * and on* attributes (treats them as event handlers), so the same
+ * `default-src 'self'` CSP that blocks string-eval doesn't help
+ * here. Called before the QR SVG is attached during TOTP enrolment.
+ *
+ * Acts in place on the source element so the caller can then
+ * importNode the cleaned tree. */
+function sanitizeSvgTree(el: Element): void {
+  // Drop scripts and the rarely-supported but historically dangerous
+  // <foreignObject> nested HTML escape hatch.
+  el.querySelectorAll("script, foreignObject").forEach((n) => n.remove());
+  const walk = (node: Element) => {
+    for (const attr of Array.from(node.attributes)) {
+      if (attr.name.toLowerCase().startsWith("on")) {
+        node.removeAttribute(attr.name);
+      }
+    }
+    for (const child of Array.from(node.children)) walk(child);
+  };
+  walk(el);
+}
+
+type TabId = "display" | "sessions" | "notify" | "voice" | "account" | "debug";
 const LS_LAST_TAB = "ccpipe.settings.tab";
 const DEFAULT_TAB: TabId = "display";
 
 function loadLastTab(): TabId {
   try {
     const v = localStorage.getItem(LS_LAST_TAB);
-    if (v === "display" || v === "voice" || v === "account") return v;
+    // L9: include "debug" — buildTabs() renders all four, but a user
+    // who selected the debug tab and reopened settings was bounced
+    // back to display every time because the validator dropped it.
+    if (v === "display" || v === "sessions" || v === "notify" || v === "voice" || v === "account" || v === "debug") return v;
   } catch {}
   return DEFAULT_TAB;
 }
@@ -45,20 +85,24 @@ function saveLastTab(t: TabId): void {
   try { localStorage.setItem(LS_LAST_TAB, t); } catch {}
 }
 
-type TtsScope = "full" | "last_paragraph" | "last_sentence" | "last_question" | "off";
+type TtsScope = "full" | "first_paragraph" | "first_sentence" | "last_paragraph"
+  | "last_sentence" | "last_question" | "off";
 type TtsServerConfig = {
   voice: string;
   speech_rate: number;
   enabled: boolean;
   scope: TtsScope;
+  progress?: boolean;
 };
 
 const SCOPE_OPTIONS: Array<{ value: TtsScope; label: string }> = [
-  { value: "full",           label: "Full response" },
-  { value: "last_paragraph", label: "Last paragraph" },
-  { value: "last_sentence",  label: "Last sentence" },
-  { value: "last_question",  label: "Last question (or paragraph)" },
-  { value: "off",            label: "Off (don't speak)" },
+  { value: "full",            label: "Full response" },
+  { value: "first_paragraph", label: "First paragraph" },
+  { value: "first_sentence",  label: "First sentence" },
+  { value: "last_paragraph",  label: "Last paragraph" },
+  { value: "last_sentence",   label: "Last sentence" },
+  { value: "last_question",   label: "Last question (or paragraph)" },
+  { value: "off",             label: "Off (don't speak)" },
 ];
 
 export interface SettingsOpts {
@@ -71,46 +115,83 @@ export interface SettingsOpts {
    * streamer can adopt the new VAD / max-record values without waiting
    * for the next page load. */
   onMicConfigChange?: (cfg: MicConfig) => void;
+  /** Capture a diagnostic snapshot of the live terminal + WS + buffer
+   * state and pop the debug modal. Provided by main.ts (closure over
+   * the active session's socket + terminalApi); the Debug section
+   * here just renders a button that invokes it. The same affordance
+   * is also bound to Ctrl+Shift+D in main.ts. */
+  onCaptureDebugSnapshot?: () => void;
+  /** Play the voice test's sample through the session's own audio player
+   * (on Safari only one element plays at a time). Absent on the landing
+   * page, where there's no player. */
+  playSample?: (blob: Blob) => Promise<void>;
 }
 
 let activeOverlay: HTMLDivElement | null = null;
+// Element that had focus when the dialog opened; focus is restored to it
+// on close so keyboard/switch-access users don't lose their place.
+let settingsOpener: HTMLElement | null = null;
 
 export function openSettings(opts: SettingsOpts): void {
   if (activeOverlay) return;
+
+  // Remember what had focus so we can restore it on close (keyboard /
+  // switch-access users otherwise lose their place to <body>).
+  settingsOpener = (document.activeElement as HTMLElement | null) ?? null;
 
   const overlay = document.createElement("div");
   overlay.className = "modal-overlay";
   activeOverlay = overlay;
 
   const modal = document.createElement("div");
-  modal.className = "modal";
+  // modal--settings: a full-screen sheet on a phone, a wide two-pane dialog
+  // (tabs down the side) on a tablet / desktop — see styles.css.
+  modal.className = "modal modal--settings";
   modal.setAttribute("role", "dialog");
   modal.setAttribute("aria-modal", "true");
   modal.setAttribute("aria-label", "Settings");
 
   // Tab structure: Display (local browser), Voice (server-side TTS),
-  // Account (credentials + two-factor). Each tab panel hosts one or two
+  // Account (credentials, two-factor, passkeys). Each tab panel hosts one or more
   // <section> blocks. Two-factor lives inside the Account panel so the
   // identity-related controls are co-located.
   const displayPanel = document.createElement("div");
   displayPanel.className = "modal__panel";
   displayPanel.dataset.tab = "display";
-  displayPanel.append(buildDisplaySection(opts));
+  displayPanel.append(buildDisplaySection(opts), buildStatsSection());
+
+  const sessionsPanel = document.createElement("div");
+  sessionsPanel.className = "modal__panel";
+  sessionsPanel.dataset.tab = "sessions";
+  sessionsPanel.append(buildSessionsSection(), buildArchiveSection());
+
+  const notifyPanel = document.createElement("div");
+  notifyPanel.className = "modal__panel";
+  notifyPanel.dataset.tab = "notify";
+  notifyPanel.append(buildNotifySection());
 
   const voicePanel = document.createElement("div");
   voicePanel.className = "modal__panel";
   voicePanel.dataset.tab = "voice";
-  voicePanel.append(buildVoiceSection(), buildVoiceInputSection(opts));
+  voicePanel.append(buildVoiceSection(opts.playSample), buildVoiceInputSection(opts));
 
   const accountPanel = document.createElement("div");
   accountPanel.className = "modal__panel";
   accountPanel.dataset.tab = "account";
-  accountPanel.append(buildAccountSection(opts), buildTwoFactorSection());
+  accountPanel.append(buildAccountSection(opts), buildTwoFactorSection(), buildPasskeySection());
+
+  const debugPanel = document.createElement("div");
+  debugPanel.className = "modal__panel";
+  debugPanel.dataset.tab = "debug";
+  debugPanel.append(buildDebugSection(opts));
 
   const panels: Record<TabId, HTMLElement> = {
     display: displayPanel,
+    sessions: sessionsPanel,
+    notify: notifyPanel,
     voice: voicePanel,
     account: accountPanel,
+    debug: debugPanel,
   };
 
   const initial = loadLastTab();
@@ -119,11 +200,16 @@ export function openSettings(opts: SettingsOpts): void {
     for (const id of Object.keys(panels) as TabId[]) {
       panels[id].classList.toggle("modal__panel--active", id === next);
     }
+    body.scrollTop = 0;
     saveLastTab(next);
   });
   panels[initial].classList.add("modal__panel--active");
 
-  modal.append(buildHeader(), tabs, displayPanel, voicePanel, accountPanel, buildAboutFooter());
+  // The panels scroll inside .modal__body; header, tabs and footer stay put.
+  const body = document.createElement("div");
+  body.className = "modal__body";
+  body.append(displayPanel, sessionsPanel, notifyPanel, voicePanel, accountPanel, debugPanel);
+  modal.append(buildHeader(), tabs, body, buildAboutFooter());
 
   overlay.appendChild(modal);
   document.body.appendChild(overlay);
@@ -132,11 +218,31 @@ export function openSettings(opts: SettingsOpts): void {
   overlay.addEventListener("click", (e) => {
     if (e.target === overlay) closeSettings();
   });
-  // Esc → close.
+  // Esc → close; Tab/Shift+Tab is trapped so focus can't escape to the
+  // terminal behind the (aria-)modal dialog.
+  const FOCUSABLE =
+    'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), ' +
+    'textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
   const onKey = (e: KeyboardEvent) => {
     if (e.key === "Escape") {
       e.preventDefault();
       closeSettings();
+      return;
+    }
+    if (e.key !== "Tab") return;
+    const focusable = Array.from(
+      modal.querySelectorAll<HTMLElement>(FOCUSABLE),
+    ).filter((el) => el.offsetParent !== null || el === document.activeElement);
+    if (focusable.length === 0) return;
+    const first = focusable[0];
+    const last = focusable[focusable.length - 1];
+    const active = document.activeElement as HTMLElement | null;
+    if (e.shiftKey && (active === first || !modal.contains(active))) {
+      e.preventDefault();
+      last.focus();
+    } else if (!e.shiftKey && active === last) {
+      e.preventDefault();
+      first.focus();
     }
   };
   document.addEventListener("keydown", onKey);
@@ -153,6 +259,9 @@ export function closeSettings(): void {
   activeOverlay.dispatchEvent(new CustomEvent("close-cleanup"));
   activeOverlay.remove();
   activeOverlay = null;
+  // Restore focus to whatever opened the dialog.
+  try { settingsOpener?.focus(); } catch {}
+  settingsOpener = null;
 }
 
 // ─── Header ─────────────────────────────────────────────────────────────
@@ -176,8 +285,11 @@ function buildTabs(initial: TabId, onChange: (next: TabId) => void): HTMLElement
   bar.setAttribute("role", "tablist");
   const items: Array<{ id: TabId; label: string }> = [
     { id: "display", label: "display" },
+    { id: "sessions", label: "sessions" },
+    { id: "notify",  label: "notifications" },
     { id: "voice",   label: "voice"   },
     { id: "account", label: "account" },
+    { id: "debug",   label: "debug"   },
   ];
   const buttons: HTMLButtonElement[] = [];
   for (const it of items) {
@@ -205,9 +317,10 @@ function buildTabs(initial: TabId, onChange: (next: TabId) => void): HTMLElement
   };
   // Arrow-key navigation between tabs for keyboard users.
   bar.addEventListener("keydown", (e) => {
-    if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+    // Left/Right for the tab row, Up/Down when it's the side list.
+    if (!["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown"].includes(e.key)) return;
     const cur = buttons.findIndex((b) => b.getAttribute("aria-selected") === "true");
-    const delta = e.key === "ArrowRight" ? 1 : -1;
+    const delta = e.key === "ArrowRight" || e.key === "ArrowDown" ? 1 : -1;
     const next = (cur + delta + buttons.length) % buttons.length;
     const nextId = buttons[next].dataset.tab as TabId;
     activate(nextId);
@@ -219,7 +332,7 @@ function buildTabs(initial: TabId, onChange: (next: TabId) => void): HTMLElement
 
 // ─── Voice section ──────────────────────────────────────────────────────
 
-function buildVoiceSection(): HTMLElement {
+function buildVoiceSection(playSample?: (blob: Blob) => Promise<void>): HTMLElement {
   const sec = document.createElement("section");
   sec.className = "modal__section";
   sec.innerHTML = `
@@ -243,10 +356,10 @@ function buildVoiceSection(): HTMLElement {
         </select>
       </label>
       <label class="row">
-        <span class="row__label">Notify when backgrounded
-          <span class="row__hint">browser notification on response, requires permission</span>
+        <span class="row__label">Read progress notes too
+          <span class="row__hint">what Claude says between tool calls, not only the reply that ends its turn</span>
         </span>
-        <input type="checkbox" name="notify" class="checkbox"/>
+        <input type="checkbox" name="progress" class="checkbox"/>
       </label>
     </div>
     <div class="modal__row-actions">
@@ -259,36 +372,10 @@ function buildVoiceSection(): HTMLElement {
   const rate = sec.querySelector<HTMLInputElement>("input[name=speech_rate]")!;
   const rateValue = sec.querySelector<HTMLElement>("[data-role=rate-value]")!;
   const scopeSelect = sec.querySelector<HTMLSelectElement>("select[name=scope]")!;
-  const notifyCheckbox = sec.querySelector<HTMLInputElement>("input[name=notify]")!;
+  const progressCheckbox = sec.querySelector<HTMLInputElement>("input[name=progress]")!;
   const testBtn = sec.querySelector<HTMLButtonElement>("[data-role=test]")!;
   const saveBtn = sec.querySelector<HTMLButtonElement>("[data-role=save]")!;
   const status = sec.querySelector<HTMLElement>("[data-role=voice-status]")!;
-
-  // Notification toggle: pure client-side preference, so wire it
-  // independently of the Save voice button. Requesting permission must
-  // happen from a user gesture (the click here), so do it inline.
-  import("./notifications").then(({ isEnabled, setEnabled, requestPermission, notificationsSupported }) => {
-    if (!notificationsSupported()) {
-      notifyCheckbox.disabled = true;
-      notifyCheckbox.title = "this browser doesn't support notifications";
-      return;
-    }
-    notifyCheckbox.checked = isEnabled();
-    notifyCheckbox.addEventListener("change", async () => {
-      if (notifyCheckbox.checked) {
-        const perm = await requestPermission();
-        if (perm !== "granted") {
-          notifyCheckbox.checked = false;
-          status.textContent = "notification permission denied";
-          status.classList.add("modal__status--error");
-          return;
-        }
-        setEnabled(true);
-      } else {
-        setEnabled(false);
-      }
-    });
-  });
 
   rate.addEventListener("input", () => {
     rateValue.textContent = `${parseFloat(rate.value).toFixed(2)}×`;
@@ -300,6 +387,11 @@ function buildVoiceSection(): HTMLElement {
         fetch("/api/tts/voices", { credentials: "same-origin" }),
         fetch("/api/tts/config", { credentials: "same-origin" }),
       ]);
+      // L10: check res.ok before parsing JSON. A 401/403 used to fall
+      // through to `await .json()` → `{detail: "..."}` → `cfg.speech_rate.toFixed`
+      // throwing TypeError → "failed to load: undefined" in the UI.
+      if (!voicesRes.ok) throw new Error(`/api/tts/voices: ${voicesRes.status}`);
+      if (!configRes.ok) throw new Error(`/api/tts/config: ${configRes.status}`);
       const { voices = [] } = (await voicesRes.json()) as { voices: string[] };
       const cfg = (await configRes.json()) as TtsServerConfig;
       select.innerHTML = "";
@@ -327,29 +419,83 @@ function buildVoiceSection(): HTMLElement {
       // Default to last_paragraph if the server returned an unknown value.
       const knownScope = SCOPE_OPTIONS.some(o => o.value === cfg.scope);
       scopeSelect.value = knownScope ? cfg.scope : "last_paragraph";
+      progressCheckbox.checked = cfg.progress === true;
+      // Only now is the form populated with the server's real config —
+      // enable Save. Until this point Save stays disabled so a failed
+      // load can't be "saved", overwriting the server's voice/rate/scope
+      // with the inputs' default placeholder values.
+      saveBtn.disabled = false;
     } catch (err) {
       status.textContent = `failed to load: ${(err as Error).message}`;
       status.classList.add("modal__status--error");
+      // Leave Save disabled: the form does not reflect server state.
     }
   };
+  // Gate Save until loadConfig succeeds (see below).
+  saveBtn.disabled = true;
   loadConfig();
 
   // Test button: plays a sample with the currently-selected voice
   // through the browser audio element (no Web Audio routing — simple
   // playback so it can't break if AudioContext quirks bite).
+  //
+  // Fetched and played from memory, not from the URL: Safari plays a media
+  // URL only from a server that answers byte-range requests, and the
+  // streamed sample doesn't — on the iPad that was "preview failed: The
+  // operation was aborted" (2026-11-03). The element is started inside the
+  // tap (a moment of silence) so Safari still lets it play after the fetch.
   let preview: HTMLAudioElement | null = null;
-  testBtn.addEventListener("click", () => {
+  let previewUrl: string | null = null;
+  const disposePreview = () => {
+    if (previewUrl) { URL.revokeObjectURL(previewUrl); previewUrl = null; }
+    if (!preview) return;
+    preview.pause();
+    // L12: clear src so the element becomes eligible for GC even if a
+    // playback callback still holds a transient reference.
+    preview.src = "";
+    preview = null;
+  };
+  testBtn.addEventListener("click", async () => {
     const voice = select.value;
     if (!voice) return;
-    if (preview) { preview.pause(); preview = null; }
+    disposePreview();
+    status.classList.remove("modal__status--error");
+    status.textContent = "";
+    // In a session: its player plays it (it unlocked on this very tap).
+    // On the landing page: our own element, started inside the tap.
+    const el = playSample ? null : new Audio();
+    preview = el;
+    if (el) {
+      el.src = silence();
+      el.play().catch(() => {});
+    }
     const text = encodeURIComponent("Voice test, one two three.");
     const url = `/api/tts/preview?voice=${encodeURIComponent(voice)}&text=${text}`;
-    preview = new Audio(url);
-    preview.play().catch((err) => {
-      status.textContent = `preview failed: ${err.message ?? err}`;
+    let step = "fetch";
+    try {
+      const res = await fetch(url, { credentials: "same-origin" });
+      if (!res.ok) throw new Error(`status ${res.status}`);
+      const blob = await res.blob();
+      if (preview !== el) return;          // closed, or tested again
+      step = "play";
+      if (playSample) {
+        await playSample(blob);
+      } else if (el) {
+        previewUrl = URL.createObjectURL(blob);
+        el.src = previewUrl;
+        await el.play();
+      }
+    } catch (err) {
+      if (preview !== el) return;
+      const e = err as DOMException;
+      status.textContent = `preview failed (${step}): ${e?.name ? e.name + ": " : ""}${e?.message ?? err}`;
       status.classList.add("modal__status--error");
-    });
+    }
   });
+  // L12: hook the existing close-cleanup channel so a settings close
+  // mid-preview tears the <audio> down rather than letting it run.
+  activeOverlay?.addEventListener("close-cleanup" as any, disposePreview,
+                                   { once: true });
 
   saveBtn.addEventListener("click", async () => {
     status.classList.remove("modal__status--error");
@@ -367,6 +513,7 @@ function buildVoiceSection(): HTMLElement {
           voice: select.value || null,
           speech_rate: parseFloat(rate.value),
           scope: scopeSelect.value as TtsScope,
+          progress: progressCheckbox.checked,
         }),
       });
       if (!res.ok) throw new Error(`status ${res.status}`);
@@ -415,6 +562,12 @@ function buildVoiceInputSection(opts: SettingsOpts): HTMLElement {
         </span>
         <input type="range" name="max_recording_seconds" min="10" max="300" step="5" value="60" class="slider"/>
       </label>
+      <label class="row">
+        <span class="row__label">Voice processing on this device
+          <span class="row__hint">echo cancellation, noise suppression and auto gain. On Firefox for Android these put the phone into call mode for each recording, which may stop the mic starting; off, quiet speech may be missed. Applies from the next recording</span>
+        </span>
+        <input type="checkbox" name="mic_processing" class="checkbox"/>
+      </label>
     </div>
     <div class="modal__row-actions">
       <span class="modal__status" data-role="voice-input-status"></span>
@@ -431,6 +584,10 @@ function buildVoiceInputSection(opts: SettingsOpts): HTMLElement {
   const maxLabel = sec.querySelector<HTMLElement>("[data-role=max-value]")!;
   const saveBtn = sec.querySelector<HTMLButtonElement>("[data-role=save]")!;
   const status = sec.querySelector<HTMLElement>("[data-role=voice-input-status]")!;
+  // Per device (localStorage), so it applies at once rather than on Save.
+  const processing = sec.querySelector<HTMLInputElement>("input[name=mic_processing]")!;
+  processing.checked = loadMicProcessing();
+  processing.addEventListener("change", () => saveMicProcessing(processing.checked));
 
   const fmtSeconds = (ms: number) => `${(ms / 1000).toFixed(ms % 1000 === 0 ? 0 : 1)}s`;
   const updateLabels = () => {
@@ -510,10 +667,17 @@ function buildAccountSection(opts: SettingsOpts): HTMLElement {
         <span class="row__label">New password (optional)</span>
         <input type="password" name="newPassword" class="input" autocomplete="new-password"/>
       </label>
+      <label class="row" data-role="totp-row" hidden>
+        <span class="row__label">2FA code</span>
+        <input type="text" name="code" class="input" inputmode="numeric"
+               autocomplete="one-time-code" pattern="[0-9]*" maxlength="8"
+               placeholder="6-digit code"/>
+      </label>
     </div>
     <div class="modal__row-actions">
       <span class="modal__status" data-role="account-status"></span>
       <button type="button" class="btn btn--ghost" data-role="signout">${ICONS.logout}<span>sign out</span></button>
+      <button type="button" class="btn btn--ghost" data-role="signout-all" title="Sign out every device, including this one">${ICONS.logout}<span>sign out everywhere</span></button>
       <button type="button" class="btn btn--primary" data-role="save">Save credentials</button>
     </div>
   `;
@@ -522,8 +686,22 @@ function buildAccountSection(opts: SettingsOpts): HTMLElement {
   const currentPw = sec.querySelector<HTMLInputElement>("input[name=currentPassword]")!;
   const newUser = sec.querySelector<HTMLInputElement>("input[name=newUsername]")!;
   const newPw = sec.querySelector<HTMLInputElement>("input[name=newPassword]")!;
+  const code = sec.querySelector<HTMLInputElement>("input[name=code]")!;
+  const totpRow = sec.querySelector<HTMLElement>("[data-role=totp-row]")!;
   const saveBtn = sec.querySelector<HTMLButtonElement>("[data-role=save]")!;
   const signOutBtn = sec.querySelector<HTMLButtonElement>("[data-role=signout]")!;
+  const signOutAllBtn = sec.querySelector<HTMLButtonElement>("[data-role=signout-all]")!;
+
+  // Reveal the 2FA code input when the account has TOTP enrolled (H1).
+  // /api/auth/status surfaces otp_enrolled only for authenticated callers,
+  // which we are inside the settings modal.
+  (async () => {
+    try {
+      const r = await fetch("/api/auth/status", { credentials: "same-origin" });
+      const s = await r.json();
+      if (s && s.otp_enrolled) totpRow.hidden = false;
+    } catch { /* leave hidden — server will reject with 401 if needed */ }
+  })();
 
   saveBtn.addEventListener("click", async () => {
     status.classList.remove("modal__status--error");
@@ -543,6 +721,7 @@ function buildAccountSection(opts: SettingsOpts): HTMLElement {
       currentPassword: currentPw.value,
       newUsername: newUser.value || undefined,
       newPassword: newPw.value || undefined,
+      code: code.value.trim() || undefined,
     });
     saveBtn.disabled = false;
     if ("error" in result) {
@@ -558,7 +737,37 @@ function buildAccountSection(opts: SettingsOpts): HTMLElement {
   });
 
   signOutBtn.addEventListener("click", async () => {
+    // A signed-out device mustn't go on receiving Claude's questions as
+    // notifications: turn its push off first (that call needs the login).
+    await disablePush().catch(() => {});
     await apiLogout().catch(() => {});
+    closeSettings();
+    opts.onSessionInvalidated();
+  });
+
+  // Two-tap confirm (the app has no confirm dialogs): signs out the phone,
+  // iPad and every other device too.
+  let signOutAllArmed: number | null = null;
+  const signOutAllLabel = signOutAllBtn.querySelector("span")!;
+  signOutAllBtn.addEventListener("click", async () => {
+    if (signOutAllArmed === null) {
+      signOutAllLabel.textContent = "tap again to confirm";
+      signOutAllArmed = window.setTimeout(() => {
+        signOutAllArmed = null;
+        signOutAllLabel.textContent = "sign out everywhere";
+      }, 4000);
+      return;
+    }
+    clearTimeout(signOutAllArmed);
+    signOutAllArmed = null;
+    try {
+      await logoutEverywhere();
+    } catch (err) {
+      status.classList.add("modal__status--error");
+      status.textContent = (err as Error).message;
+      signOutAllLabel.textContent = "sign out everywhere";
+      return;
+    }
     closeSettings();
     opts.onSessionInvalidated();
   });
@@ -569,15 +778,63 @@ function buildAccountSection(opts: SettingsOpts): HTMLElement {
 // ─── Display section ────────────────────────────────────────────────────
 
 function buildDisplaySection(opts: SettingsOpts): HTMLElement {
-  const sec = document.createElement("section");
-  sec.className = "modal__section";
+  // A group of sections — text, terminal font, cursor, rendering — rather
+  // than one long list. Display prefs live in this browser's storage, so
+  // only THIS device's terminal font is shown: the one terminal.ts uses
+  // here (isMobileLayout: coarse pointer or ≤ 768 px → the "mobile" font,
+  // which covers phones and tablets).
+  const sec = document.createElement("div");
+  sec.className = "modal__group";
+  const fontGrid: "Desktop" | "Mobile" = isMobileLayout() ? "Mobile" : "Desktop";
+  // A desktop window narrower than 768 px uses the small-screen font too.
+  const device = fontGrid === "Mobile" && deviceClass() === "desktop" ? "narrow window" : deviceClass();
   const prefs = loadDisplayPrefs();
+  // System-mono fallback stack mirrored here so the card grid can
+  // render its preview in the actual font the terminal will use.
+  // Kept in sync with the resolver in terminal-fonts.ts — the
+  // "system" entry uses this stack verbatim; custom fonts prepend
+  // their quoted name to it.
+  const SYSTEM_STACK =
+    'ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace';
+  const familyFor = (f: typeof TERMINAL_FONTS[number]): string =>
+    f.family ? `'${f.family}', ${SYSTEM_STACK}` : SYSTEM_STACK;
+
+  // Sample text picked to surface the differences between fonts at
+  // a glance: lowercase x-height + zero/O/Q confusables + a mix of
+  // ligature glyphs that lots of code fonts pretty up.
+  const PREVIEW_TEXT = "abc 0Oo => != const";
+
+  // Render the font catalogue as a card grid. Each card previews
+  // the font's actual rendering (font-display: swap means the
+  // browser fetches the woff2 as soon as a card lands, so previews
+  // settle within a few hundred ms). Mobile-friendly fonts get a
+  // ★ glyph so small-screen users can spot them at a glance.
+  //
+  // SAFETY INVARIANT: f.id / f.label / f.hint below are interpolated
+  // into innerHTML WITHOUT escaping. That is safe ONLY because
+  // TERMINAL_FONTS is a static, developer-authored catalogue (see
+  // terminal-fonts.ts) — none of it is user- or server-supplied. If a
+  // future change ever sources font entries from user input or the
+  // network, switch this to textContent/setAttribute construction.
+  const fontCardsHTML = (selected: string, gridName: string) =>
+    `<div class="font-picker" role="radiogroup" aria-label="${gridName}">`
+    + TERMINAL_FONTS.map(f => {
+        const isSel = f.id === selected;
+        return `<button type="button" class="font-card${isSel ? " selected" : ""}" `
+          + `data-font-id="${f.id}" data-grid="${gridName}" `
+          + `role="radio" aria-checked="${isSel}" title="${f.hint ?? f.label}">`
+          + `<span class="font-card__label">${f.label}${f.mobileFriendly ? ' <span class="font-card__star">★</span>' : ""}</span>`
+          + `<span class="font-card__sample" style="font-family:${familyFor(f).replace(/"/g, '&quot;')}">${PREVIEW_TEXT}</span>`
+          + `</button>`;
+      }).join("")
+    + `</div>`;
   sec.innerHTML = `
-    <h2 class="modal__section-title">display</h2>
+    <section class="modal__section">
+    <h2 class="modal__section-title">text</h2>
     <div class="modal__rows">
       <label class="row">
         <span class="row__label">Font size <span class="row__hint" data-role="fontSize-value">${prefs.fontSize}px</span></span>
-        <input type="range" name="fontSize" min="11" max="22" step="1" value="${prefs.fontSize}" class="slider"/>
+        <input type="range" name="fontSize" min="8" max="22" step="1" value="${prefs.fontSize}" class="slider"/>
       </label>
       <label class="row">
         <span class="row__label">Line height <span class="row__hint" data-role="lineHeight-value">${prefs.lineHeight.toFixed(2)}</span></span>
@@ -587,6 +844,23 @@ function buildDisplaySection(opts: SettingsOpts): HTMLElement {
         <span class="row__label">Letter spacing <span class="row__hint" data-role="letterSpacing-value">${prefs.letterSpacing}px</span></span>
         <input type="range" name="letterSpacing" min="0" max="3" step="0.5" value="${prefs.letterSpacing}" class="slider"/>
       </label>
+    </div>
+    </section>
+    <section class="modal__section">
+    <h2 class="modal__section-title">terminal font · ${device}</h2>
+    <div class="modal__rows">
+      <div class="row row--stacked">
+        <span class="row__label">Font on this ${device}
+          <span class="row__hint" data-role="terminalFont${fontGrid}-hint"></span>
+          ${fontGrid === "Mobile" ? `<span class="row__hint">★ marks fonts tuned for small screens</span>` : ""}
+        </span>
+        ${fontCardsHTML(fontGrid === "Mobile" ? prefs.terminalFontMobile : prefs.terminalFontDesktop, fontGrid)}
+      </div>
+    </div>
+    </section>
+    <section class="modal__section">
+    <h2 class="modal__section-title">cursor</h2>
+    <div class="modal__rows">
       <label class="row">
         <span class="row__label">Cursor style</span>
         <select name="cursorStyle" class="select">
@@ -596,14 +870,50 @@ function buildDisplaySection(opts: SettingsOpts): HTMLElement {
         </select>
       </label>
       <label class="row">
+        <span class="row__label">Cursor (unfocused)
+          <span class="row__hint">how the cursor looks when xterm doesn't have focus</span>
+        </span>
+        <select name="cursorInactiveStyle" class="select">
+          <option value="outline"${prefs.cursorInactiveStyle === "outline" ? " selected" : ""}>outline</option>
+          <option value="bar"${prefs.cursorInactiveStyle === "bar" ? " selected" : ""}>bar</option>
+          <option value="block"${prefs.cursorInactiveStyle === "block" ? " selected" : ""}>block</option>
+          <option value="underline"${prefs.cursorInactiveStyle === "underline" ? " selected" : ""}>underline</option>
+          <option value="none"${prefs.cursorInactiveStyle === "none" ? " selected" : ""}>none (hide)</option>
+        </select>
+      </label>
+      <label class="row">
+        <span class="row__label">Cursor colour</span>
+        <div class="cursor-swatches" role="radiogroup" aria-label="Cursor colour">
+          ${CURSOR_COLORS.map(c =>
+            `<button type="button" class="cursor-swatch${c.id === prefs.cursorColor ? " selected" : ""}" `
+            + `data-cursor-color="${c.id}" role="radio" aria-checked="${c.id === prefs.cursorColor}" `
+            + `title="${c.label}" style="background:${c.value}"></button>`
+          ).join("")}
+        </div>
+      </label>
+      <label class="row">
+        <span class="row__label">Cursor width <span class="row__hint" data-role="cursorWidth-value">${prefs.cursorWidth}px</span></span>
+        <input type="range" name="cursorWidth" min="1" max="3" step="1" value="${prefs.cursorWidth}" class="slider"/>
+      </label>
+      <label class="row">
         <span class="row__label">Cursor blink</span>
         <input type="checkbox" name="cursorBlink" class="checkbox"${prefs.cursorBlink ? " checked" : ""}/>
       </label>
     </div>
-    <div class="modal__row-actions">
-      <button type="button" class="btn btn--ghost" data-role="reset">Reset defaults</button>
-      <span class="modal__status" data-role="display-status">live</span>
+    </section>
+    <section class="modal__section">
+    <h2 class="modal__section-title">rendering</h2>
+    <div class="modal__rows">
+      <label class="row">
+        <span class="row__label">WebGL renderer <span class="row__hint">this ${device} only · turn off if letters come out garbled or blank</span></span>
+        <input type="checkbox" name="webgl" class="checkbox"${prefs.webgl ? " checked" : ""}/>
+      </label>
     </div>
+    <div class="modal__row-actions">
+      <span class="modal__status" data-role="display-status">changes apply as you make them · saved on this ${device}</span>
+      <button type="button" class="btn btn--ghost" data-role="reset">Reset display</button>
+    </div>
+    </section>
   `;
 
   // Mutable working copy. We seeded it once from loadDisplayPrefs() at
@@ -636,18 +946,111 @@ function buildDisplaySection(opts: SettingsOpts): HTMLElement {
     .addEventListener("change", (e) => {
       apply({ ...working, cursorStyle: (e.target as HTMLSelectElement).value as any });
     });
+  sec.querySelector<HTMLSelectElement>("select[name=cursorInactiveStyle]")!
+    .addEventListener("change", (e) => {
+      apply({ ...working, cursorInactiveStyle: (e.target as HTMLSelectElement).value as any });
+    });
   sec.querySelector<HTMLInputElement>("input[name=cursorBlink]")!
     .addEventListener("change", (e) => {
       apply({ ...working, cursorBlink: (e.target as HTMLInputElement).checked });
     });
-
-  sec.querySelector<HTMLButtonElement>("[data-role=reset]")!
-    .addEventListener("click", () => {
-      apply({ ...DEFAULT_PREFS });
-      // Refresh inputs to reflect defaults
-      closeSettings();
-      setTimeout(() => openSettings(opts), 50);
+  sec.querySelector<HTMLInputElement>("input[name=webgl]")!
+    .addEventListener("change", (e) => {
+      apply({ ...working, webgl: (e.target as HTMLInputElement).checked });
     });
+  // Cursor-width slider — wireRange would format as a float but we
+  // want integer px display.
+  wireRange("cursorWidth", (n) => `${Math.round(n)}px`);
+  // Cursor-colour swatches — click any swatch to select. Manages
+  // both the visual selected state and the underlying pref via the
+  // standard apply() path.
+  const swatchEls = sec.querySelectorAll<HTMLButtonElement>(".cursor-swatch");
+  swatchEls.forEach(btn => {
+    btn.addEventListener("click", (e) => {
+      e.preventDefault();
+      const id = btn.dataset.cursorColor;
+      if (!id) return;
+      swatchEls.forEach(b => {
+        const on = b === btn;
+        b.classList.toggle("selected", on);
+        b.setAttribute("aria-checked", on ? "true" : "false");
+      });
+      apply({ ...working, cursorColor: id });
+    });
+  });
+
+  // Terminal-font selectors. On change, update the live hint with
+  // the catalogue's one-liner about the picked font and apply the
+  // pref — terminal.ts's applyPrefs re-resolves the family from the
+  // device-appropriate id so the live xterm flips fonts immediately
+  // without a page reload.
+  const updateFontHint = (target: "Desktop" | "Mobile", id: string) => {
+    const hintEl = sec.querySelector<HTMLElement>(
+      `[data-role=terminalFont${target}-hint]`);
+    if (!hintEl) return;
+    const font = TERMINAL_FONTS.find(f => f.id === id);
+    hintEl.textContent = font?.hint ?? "";
+  };
+  updateFontHint("Desktop", prefs.terminalFontDesktop);
+  updateFontHint("Mobile",  prefs.terminalFontMobile);
+
+  // Font-picker card grids — click any card to select. Both grids
+  // share one delegated click handler; data-grid distinguishes them
+  // so the same card-id can be picked independently for desktop and
+  // mobile (the most common case: "system" on desktop, a bundled
+  // font on mobile).
+  const fontCards = sec.querySelectorAll<HTMLButtonElement>(".font-card");
+  fontCards.forEach(card => {
+    card.addEventListener("click", (e) => {
+      e.preventDefault();
+      const id = card.dataset.fontId;
+      const grid = card.dataset.grid as "Desktop" | "Mobile" | undefined;
+      if (!id || !grid) return;
+      // Mark this card selected within its grid; clear siblings.
+      sec.querySelectorAll<HTMLButtonElement>(
+        `.font-card[data-grid="${grid}"]`).forEach(b => {
+          const on = b === card;
+          b.classList.toggle("selected", on);
+          b.setAttribute("aria-checked", on ? "true" : "false");
+        });
+      updateFontHint(grid, id);
+      apply({
+        ...working,
+        ...(grid === "Desktop"
+          ? { terminalFontDesktop: id }
+          : { terminalFontMobile: id }),
+      });
+    });
+  });
+
+  // "Reset defaults" wipes every display pref (fonts, cursor, sizes) and
+  // there's no undo, so require a confirming second click — the same
+  // inline arm pattern used for destructive delete/kill actions
+  // elsewhere — rather than nuking on a single mis-tap.
+  const resetBtn = sec.querySelector<HTMLButtonElement>("[data-role=reset]")!;
+  const resetLabel = resetBtn.textContent;
+  let resetArmed = false;
+  let resetArmTimer: number | null = null;
+  const disarmReset = (): void => {
+    resetArmed = false;
+    if (resetArmTimer !== null) { clearTimeout(resetArmTimer); resetArmTimer = null; }
+    resetBtn.textContent = resetLabel;
+    resetBtn.classList.remove("btn--armed");
+  };
+  resetBtn.addEventListener("click", () => {
+    if (!resetArmed) {
+      resetArmed = true;
+      resetBtn.textContent = "Click again to reset";
+      resetBtn.classList.add("btn--armed");
+      resetArmTimer = window.setTimeout(disarmReset, 3000);
+      return;
+    }
+    disarmReset();
+    apply({ ...DEFAULT_PREFS });
+    // Refresh inputs to reflect defaults
+    closeSettings();
+    setTimeout(() => openSettings(opts), 50);
+  });
 
   return sec;
 }
@@ -682,24 +1085,29 @@ async function _wireTotpUi(statusEl: HTMLElement, actions: HTMLElement): Promise
       return;
     }
     if (s.otp_enrolled) {
-      statusEl.textContent = "enrolled — required at next login";
+      statusEl.textContent = "on — authenticator codes";
       statusEl.className = "totp-status totp-status--on";
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = "btn btn--ghost";
       btn.textContent = "Disable two-factor";
-      btn.addEventListener("click", () => _renderDisableForm(actions, refresh));
+      btn.addEventListener("click", () => _renderDisableForm(actions, changed));
       actions.append(btn);
     } else {
-      statusEl.textContent = "disabled — password-only login";
+      statusEl.textContent = "off";
       statusEl.className = "totp-status";
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = "btn btn--primary";
       btn.textContent = "Set up two-factor";
-      btn.addEventListener("click", () => _renderEnrollForm(actions, refresh));
+      btn.addEventListener("click", () => _renderEnrollForm(actions, changed));
       actions.append(btn);
     }
+  };
+  // TOTP on/off changes which ways to sign in can be used (passkeys section).
+  const changed = async (): Promise<void> => {
+    await refresh();
+    document.dispatchEvent(new Event(SIGNIN_CHANGED));
   };
   await refresh();
 }
@@ -774,6 +1182,14 @@ function _renderEnrollForm(host: HTMLElement, done: () => void): void {
         // malformed; in that case we just skip the QR (the manual
         // secret fallback below still renders).
         if (svgEl && svgEl.nodeName.toLowerCase() === "svg") {
+          // Defence-in-depth: SVG <script> elements DO execute when
+          // inserted into the live DOM, and any SVG attribute whose
+          // name starts with "on" is honoured as an event handler.
+          // The current qrcode-lib build emits only <path>/<rect> so
+          // this is unreachable today, but stripping them keeps a
+          // future lib change from silently introducing XSS through
+          // this path.
+          sanitizeSvgTree(svgEl);
           qrWrap.appendChild(document.importNode(svgEl, true));
         }
       }
@@ -887,14 +1303,142 @@ function _renderDisableForm(host: HTMLElement, done: () => void): void {
   });
 }
 
+// ─── Debug section ──────────────────────────────────────────────────────
+// Single button that hands control back to main.ts's
+// onCaptureDebugSnapshot callback (which has the live socket +
+// terminalApi in its closure). Same affordance is bound to
+// Ctrl+Shift+D as a quicker route — see main.ts.
+
+function buildDebugSection(opts: SettingsOpts): HTMLElement {
+  const sec = document.createElement("section");
+  sec.className = "modal__section";
+  // Structure mirrors the other sections (rows + sibling action bar)
+  // so the layout is consistent. The body text lives inside a row's
+  // label area, which is how other "explainer + action" pairs in the
+  // settings modal are shaped.
+  sec.innerHTML = `
+    <h2 class="modal__section-title">debug</h2>
+    <div class="modal__rows">
+      <div class="row row--stacked">
+        <span class="row__label">Diagnostic snapshot
+          <span class="row__hint">
+            Captures WebSocket counters, xterm buffer state, and the
+            last 500 lines of scrollback as a single JSON blob. Use
+            when a scrollback / sizing regression happens so the
+            failure mode is reproducible. Keyboard shortcut:
+            Ctrl+Shift+D.
+          </span>
+        </span>
+      </div>
+    </div>
+    <div class="modal__row-actions">
+      <span class="modal__status" data-role="debug-status"></span>
+      <button type="button" class="btn btn--primary" data-role="capture">
+        Capture snapshot
+      </button>
+    </div>
+  `;
+  const captureBtn = sec.querySelector<HTMLButtonElement>("[data-role=capture]")!;
+  const status = sec.querySelector<HTMLElement>("[data-role=debug-status]")!;
+  if (!opts.onCaptureDebugSnapshot) {
+    // Settings can be opened from contexts where there's no active
+    // terminal (e.g. session picker). Disable the affordance with a
+    // hint rather than silently no-op'ing the button.
+    captureBtn.disabled = true;
+    captureBtn.title = "Attach a session first";
+    status.textContent = "(no active session)";
+  } else {
+    captureBtn.addEventListener("click", () => {
+      opts.onCaptureDebugSnapshot!();
+      closeSettings();
+    });
+  }
+  return sec;
+}
+
 // ─── About footer ───────────────────────────────────────────────────────
 
 function buildAboutFooter(): HTMLElement {
   const f = document.createElement("div");
   f.className = "modal__footer";
-  f.innerHTML = `
-    <span class="wordmark small">cc<span class="dot"></span>pipe</span>
-    <span class="modal__footer-meta">v${VERSION}</span>
-  `;
+
+  // Wordmark (left). Built with DOM nodes rather than innerHTML.
+  const mark = document.createElement("span");
+  mark.className = "wordmark small";
+  mark.append("cc");
+  const dot = document.createElement("span");
+  dot.className = "dot";
+  mark.append(dot, "pipe");
+
+  // Right group: version + build id, then a Force-reload button.
+  const right = document.createElement("div");
+  right.className = "modal__footer-right";
+
+  const meta = document.createElement("span");
+  meta.className = "modal__footer-meta";
+  // __BUILD_ID__ is injected at compile time (git sha + UTC build time), so
+  // this shows exactly which deployed build the page is actually running —
+  // the way to tell a stale PWA from a fresh one.
+  meta.textContent = `v${VERSION} · ${__BUILD_ID__}`;
+
+  const reload = document.createElement("button");
+  reload.type = "button";
+  reload.className = "btn modal__footer-reload";
+  reload.textContent = "Force reload";
+  reload.title = "Reload the app to pick up the latest deployed build";
+  reload.addEventListener("click", () => {
+    // index.html is served no-store, so a plain reload refetches it and the
+    // current hashed bundle — fixing the "installed PWA stuck on old code".
+    location.reload();
+  });
+  // The page reloads itself onto a new deploy (update.ts); until it has,
+  // say so here.
+  const showPending = (build: string | null): void => {
+    reload.classList.toggle("btn--primary", !!build);
+    reload.textContent = build ? "Update ready · reload" : "Force reload";
+    reload.title = build
+      ? `Build ${build} is deployed; this page is ${__BUILD_ID__}`
+      : "Reload the app to pick up the latest deployed build";
+  };
+  showPending(pendingUpdate());
+  // The dialog is simply removed on close; drop the listener the next time
+  // it fires after that.
+  const unsub = onUpdateChange((b) => { if (f.isConnected) showPending(b); else unsub(); });
+
+  right.append(meta, reload);
+  f.append(mark, right, buildScreenReadout());
   return f;
+}
+
+// What this screen reports, for checking the layout on a new device: the
+// safe-area insets (notches, home bar), the title-bar area if any, how the
+// page is running, and whether the top bar is keeping clear of iPadOS's
+// window buttons. Re-measured on resize / rotation while it's on screen.
+function buildScreenReadout(): HTMLElement {
+  const el = document.createElement("div");
+  el.className = "modal__footer-screen";
+  const insets = document.createElement("div");
+  const env = document.createElement("div");
+  el.append(insets, env);
+  const paint = (): void => {
+    const s = safeAreaInsets();
+    insets.textContent = `safe area · top ${s.top} · right ${s.right} · bottom ${s.bottom} · left ${s.left} px`;
+    const t = titlebarArea();
+    const parts = [
+      isStandalone() ? "installed app" : "browser tab",
+      isIPad() ? "iPad" : deviceClass(),
+      `window ${window.innerWidth}×${window.innerHeight}`,
+      `screen ${screen.width}×${screen.height} @${window.devicePixelRatio}x`,
+      t ? `title bar ${t.x},${t.y} ${t.width}×${t.height}` : "no title-bar area",
+      `corner gap ${document.documentElement.classList.contains("window-buttons") ? "on" : "off"}`,
+    ];
+    env.textContent = parts.join(" · ");
+  };
+  paint();
+  const onResize = (): void => {
+    if (el.isConnected) paint();
+    else window.removeEventListener("resize", onResize);
+  };
+  window.addEventListener("resize", onResize);
+  return el;
 }

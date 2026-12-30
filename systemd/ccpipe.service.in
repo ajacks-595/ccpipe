@@ -14,11 +14,28 @@ Type=exec
 # stays in the repo.
 WorkingDirectory=@REPO_ROOT@/backend
 # Default ExecStart binds 0.0.0.0 so an off-host reverse proxy (nginx)
-# can reach the backend over the LAN. When TLS is terminating at that
-# proxy, add a drop-in that resets ExecStart and re-runs uvicorn with
-# `--proxy-headers --forwarded-allow-ips=<proxy-host-IP>`; without
-# the latter the per-IP login throttle treats every request as coming
-# from the proxy. See README §"Reverse proxy" for the exact drop-in.
+# can reach the backend over the LAN.
+#
+# `--proxy-headers --forwarded-allow-ips=127.0.0.1` is included by
+# default for the **co-located** nginx case (proxy on the same host).
+# Without these flags every request appears to come from the proxy's
+# loopback IP and the per-IP login throttle collapses into a single
+# global bucket. With them, uvicorn substitutes X-Forwarded-For when
+# the immediate peer is in the allow-list.
+#
+# For an **off-host** nginx, override via a systemd drop-in that
+# replaces ExecStart with the proxy's LAN IP:
+#     mkdir -p ~/.config/systemd/user/ccpipe.service.d/
+#     cat > ~/.config/systemd/user/ccpipe.service.d/proxy.conf <<'EOF'
+#     [Service]
+#     ExecStart=
+#     ExecStart=@REPO_ROOT@/backend/.venv/bin/uvicorn ccpipe.main:app \
+#         --host 0.0.0.0 --port 8080 \
+#         --timeout-keep-alive 5 --limit-concurrency 200 \
+#         --proxy-headers --forwarded-allow-ips=<nginx-LAN-ip>
+#     EOF
+# See docs/deployment.md (Step 2: wire the ccpipe TLS drop-in).
+#
 # Slowloris hardening (pass-3 review #19): cap simultaneous in-flight
 # requests so a single source can't saturate the worker by holding
 # 500+ slow connections, and shorten the keep-alive idle window so an
@@ -28,7 +45,8 @@ WorkingDirectory=@REPO_ROOT@/backend
 ExecStart=@REPO_ROOT@/backend/.venv/bin/uvicorn ccpipe.main:app \
     --host 0.0.0.0 --port 8080 \
     --timeout-keep-alive 5 \
-    --limit-concurrency 200
+    --limit-concurrency 200 \
+    --proxy-headers --forwarded-allow-ips=127.0.0.1
 
 # Frontend bundle served by FastAPI when this exists
 Environment=CCPIPE_FRONTEND_DIST=@REPO_ROOT@/frontend/dist
@@ -44,16 +62,63 @@ Environment=CCPIPE_TTS_VOICE=bf_emma
 # initial_password.txt (mode 0400). Read it, then `shred -u` the
 # sidecar.
 #
-# To pin the credentials in advance (e.g. provisioning), use a drop-in
+# To pin the *initial* credentials (e.g. provisioning), use a drop-in
 # with mode 0600 — NOT this version-controlled file:
 #     mkdir -p ~/.config/systemd/user/ccpipe.service.d/
 #     printf "[Service]\nEnvironment=CCPIPE_AUTH_PASSWORD=hunter2\n" \
 #         > ~/.config/systemd/user/ccpipe.service.d/auth.conf
 #     chmod 600 ~/.config/systemd/user/ccpipe.service.d/auth.conf
 #     systemctl --user daemon-reload && systemctl --user restart ccpipe
+#
+# CCPIPE_AUTH_PASSWORD is **bootstrap-only**: it seeds the credentials
+# file when the file does not yet exist, then the file is authoritative.
+# Subsequent changes happen via Settings → Account in the UI. To re-seed
+# from env after the file exists, delete it
+# (`rm ~/.local/state/ccpipe/credentials`) and restart — that also
+# wipes any enrolled TOTP secret, by design.
 
 Restart=on-failure
 RestartSec=3
+
+# L14: bound the stop window so `systemctl --user restart ccpipe` isn't
+# held hostage by a slow uvicorn shutdown. SIGINT (rather than the
+# default SIGTERM) so uvicorn does its graceful WS-close path; 20s is
+# generous for any in-flight WS to drain. systemd's default 90s would
+# delay a restart from an interactive operator.
+KillSignal=SIGINT
+TimeoutStopSec=20s
+
+# CRITICAL: kill ONLY the uvicorn process on stop/restart, not the whole
+# control group. ccpipe spawns the user's tmux server (via the
+# __ccpipe_ctrl bootstrap session), which therefore lands in THIS unit's
+# cgroup along with every claude session running inside it. With the
+# default KillMode=control-group, a routine `systemctl --user restart
+# ccpipe` (every code deploy) SIGKILLs that tmux server and destroys all
+# live sessions — the user's running claude conversations included.
+# KillMode=process restarts uvicorn while leaving the tmux server (and
+# all sessions) untouched; the new uvicorn simply re-attaches to it.
+KillMode=process
+
+# ─── Sandboxing — intentionally NOT enabled ──────────────────────────
+# An earlier revision of this file applied the standard hardening
+# stack (ProtectSystem=strict, SystemCallFilter=@system-service,
+# RestrictNamespaces, etc.). For this workload it makes things WORSE,
+# not better:
+#   * ProtectSystem=strict mounts /tmp read-only, so tmux can't create
+#     /tmp/tmux-$UID for its socket — every sticky-restore + new-
+#     session 500s after a clean reboot (the dir only "worked" before
+#     reboot because an interactive shell had pre-created it).
+#   * SystemCallFilter=@system-service with @resources in the deny set
+#     SIGSYS-kills the Claude Code CLI at startup: claude calls
+#     sched_setscheduler(2) via pthread_setschedparam() to set thread
+#     priorities, and that syscall lives in @resources. Removing
+#     @resources from the deny set is not enough — claude's exact
+#     syscall surface is opaque and changes between releases, so any
+#     allow-list filter is a perpetual whack-a-mole that ends with
+#     claude dying mid-session on a stranger's upgrade.
+# The auth gate is the security boundary that matters; sandboxing the
+# service process buys little when the whole point of the service is
+# to spawn an arbitrary user-trusted Claude session anyway.
 
 # StandardOutput/Error go to journal by default; view with:
 #   journalctl --user -u ccpipe -f

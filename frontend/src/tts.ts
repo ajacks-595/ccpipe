@@ -14,18 +14,58 @@
 //
 // Browser autoplay quirks: createMediaElementSource binds the element to
 // Web Audio permanently and the element goes silent unless the graph is
-// connected to ctx.destination. We initialise lazily on first play so
-// the AudioContext starts after a user gesture (TTS toggle or mic press
-// counts as one).
+// connected to ctx.destination — or while the AudioContext is suspended.
+//
+// Safari (iPad, iPhone) is the strict one: it plays sound a page starts by
+// itself only on an element a tap has already played, and it resumes an
+// AudioContext only inside a tap (and suspends it again when the app goes
+// to the background). The element and context used to be made lazily, on
+// the first reply, outside any tap, so on the iPad replies played
+// "sometimes" (2026-11-03). Now the first tap or key press unlocks both,
+// and every tap after that resumes the context if Safari suspended it.
+// Audio the browser refuses isn't dropped: it waits, and the next tap
+// plays it (onBlockedChange lets the page say so). The visualiser's
+// analyser is only made inside a tap; until then audio plays without it.
+//
+// On an iPad or iPhone it is never made. There Safari started the context
+// suspended even inside the tap, played the routed element for 0.0 s
+// (the analyser's loudest sample: 0) and then marked the context
+// "interrupted" — the player's own reports from the user's iPad,
+// 2026-11-03. The bare element plays fine; the visualiser stays hidden.
+
+type Queued = { blob: Blob; at: number };
+
+// Audio refused for longer than this is dropped rather than played late.
+const KEEP_BLOCKED_MS = 3 * 60_000;
+// Events that count as the user's own action for autoplay.
+const GESTURES = ["pointerup", "touchend", "click", "keydown"] as const;
+
 
 import { loadTtsMuted, saveTtsMuted } from "./display-prefs";
 import * as wakeLock from "./wake-lock";
+import { silence } from "./silence";
+import { APPLE_TOUCH } from "./audio-session";
 
 export class TtsPlayer {
   // Per-utterance chunk buffer (between onStart and onEnd).
   private current: Uint8Array[] = [];
   // Completed blobs waiting to play.
-  private queue: Blob[] = [];
+  private queue: Queued[] = [];
+  // A tap has played the element (Safari's condition for playing later).
+  private unlocked = false;
+  // Playing the unlocking silence: its events aren't a reply playing.
+  private priming = false;
+  // Between deciding to play and play() (waiting on the context).
+  private starting = false;
+  // The browser refused to play; the head of the queue waits for a tap.
+  private blocked = false;
+  // A play() not yet settled. One tap fires pointerup, touchend and click;
+  // without this a second of them could start another play over the
+  // first, and Safari aborts the first.
+  private playPending = false;
+  // Numbers each play(); the outcome of one superseded by a newer play
+  // (its src replaced) is ignored.
+  private playSeq = 0;
 
   private audio: HTMLAudioElement | null = null;
   private audioCtx: AudioContext | null = null;
@@ -47,13 +87,17 @@ export class TtsPlayer {
   // attached via addEventListener anonymously stay reachable from the
   // audio element until GC, which transitively keeps `this` (the player)
   // alive longer than necessary.
-  private readonly onAudioPlaying = () => this.handlePlaybackStart();
-  private readonly onAudioPause = () => this.handlePlaybackEnd();
+  private readonly onAudioPlaying = () => { if (!this.priming) this.handlePlaybackStart(); };
+  private readonly onAudioPause = () => { if (!this.priming) this.handlePlaybackEnd(); };
   private readonly onAudioEnded = () => {
+    if (this.priming) return;
     this.handlePlaybackEnd();
     this.pumpQueue();
   };
   private readonly onAudioError = () => {
+    if (this.priming) return;
+    const e = this.audio?.error;
+    this.debug(`media error ${e?.code ?? "?"} ${e?.message ?? ""}`);
     this.handlePlaybackEnd();
     this.pumpQueue();
   };
@@ -66,10 +110,26 @@ export class TtsPlayer {
   // ``tts_mute`` WS message so the server can skip the Kokoro round-
   // trip while nobody's listening.
   onMutedChange: ((muted: boolean) => void) | null = null;
+  /** Audio is waiting for a tap (true), or the wait is over (false). */
+  onBlockedChange: ((blocked: boolean) => void) | null = null;
+  /** What the player did, a line at a time, for the server log: the only
+   * view of playback on a device we can't see (an iPad). */
+  onDebug: ((msg: string) => void) | null = null;
+  private debug(msg: string): void { try { this.onDebug?.(msg); } catch {} }
+  // While a clip plays: when it started and the loudest sample the
+  // analyser saw (0 = the graph passed silence).
+  private playStartedAt = 0;
+  private peak = -1;
+  private peakTimer: number | null = null;
+
+  private readonly onGesture = () => this.unlock();
 
   constructor(session?: string) {
     this.session = session;
     this.muted = loadTtsMuted(session);
+    for (const g of GESTURES) {
+      document.addEventListener(g, this.onGesture, { capture: true, passive: true });
+    }
   }
 
   /** Web Audio node tapping the audio output. Valid only while audio is wired. */
@@ -85,6 +145,7 @@ export class TtsPlayer {
     saveTtsMuted(muted, this.session);
     if (muted) {
       this.queue = [];
+      this.setBlocked(false);
       this.current = [];
       // Any in-flight utterance must NOT be played back if the user
       // unmutes again before it ends — otherwise we'd assemble a blob
@@ -127,21 +188,89 @@ export class TtsPlayer {
     // — WS frames are always plain ArrayBuffer.
     const blob = new Blob(this.current as BlobPart[], { type: this.mimeType });
     this.current = [];
-    this.queue.push(blob);
+    this.queue.push({ blob, at: Date.now() });
     this.pumpQueue();
   }
 
   private pumpQueue(): void {
-    if (this.muted) return;
+    if (this.muted || this.blocked || this.starting || this.priming || this.playPending) return;
     if (this.audio && !this.audio.paused) return;
     if (this.queue.length === 0) return;
-    const blob = this.queue.shift()!;
-    this.playBlob(blob);
+    this.playBlob(this.queue.shift()!);
+  }
+
+  private setBlocked(blocked: boolean): void {
+    if (this.blocked === blocked) return;
+    this.blocked = blocked;
+    try { this.onBlockedChange?.(blocked); } catch (e) { console.warn(e); }
+  }
+
+  /** Wait for a tap to play `item` (the browser refused to). */
+  private blockUntilTap(item: Queued, why: string): void {
+    this.debug(`waiting for a tap: ${why}`);
+    this.queue.unshift(item);
+    this.unlocked = false;
+    this.setBlocked(true);
+  }
+
+  /** On every tap or key press: wake a context Safari suspended, and the
+   * first time (or after a refusal) unlock the element — by playing what
+   * was waiting, or a moment of silence. Runs inside the gesture, which
+   * is what makes it count. Public for the unmute tap, which happens
+   * while still muted when the document listener sees it. */
+  unlock(): void {
+    if (this.muted) return;
+    this.ensureWebAudio();
+    this.ensureGraph();
+    const ctx = this.audioCtx;
+    if (ctx && ctx.state !== "running") {
+      this.debug(`tap: resuming context (${ctx.state})`);
+      ctx.resume().catch(() => {});
+    }
+    if (this.unlocked && !this.blocked) return;
+    if (this.blocked) this.debug("tap: playing what was waiting");
+    const a = this.audio;
+    if (!a || !a.paused || this.starting || this.priming || this.playPending) return;
+    if (this.blocked) {
+      this.setBlocked(false);
+      const now = Date.now();
+      this.queue = this.queue.filter((q) => now - q.at < KEEP_BLOCKED_MS);
+      const next = this.queue.shift();
+      if (next) { this.startPlayback(next); return; }
+    }
+    // On the iPad this is the moment Safari counts the page as playing
+    // media (the server log, to match against the music stopping).
+    if (APPLE_TOUCH) this.debug("tap: unlocking the voice player (a moment of silence)");
+    this.priming = true;
+    a.src = silence();
+    const seq = ++this.playSeq;
+    a.play().then(() => {
+      this.unlocked = true;
+      if (seq === this.playSeq) { try { a.pause(); } catch {} }
+    }).catch((err) => {
+      // Aborted (the iPad, before the clip loaded) still counts: the tap's
+      // permission sticks to the element. Refused doesn't.
+      if ((err as DOMException)?.name === "AbortError") this.unlocked = true;
+    }).finally(() => {
+      this.priming = false;
+      this.pumpQueue();
+    });
   }
 
   private ensureWebAudio(): void {
     if (this.audio) return;
     this.audio = new Audio();
+    this.audio.addEventListener("playing", this.onAudioPlaying);
+    this.audio.addEventListener("pause", this.onAudioPause);
+    this.audio.addEventListener("ended", this.onAudioEnded);
+    this.audio.addEventListener("error", this.onAudioError);
+  }
+
+  /** The analyser for the visualiser. Only from unlock(), inside a tap, so
+   * the context starts running; made once. */
+  private ensureGraph(): void {
+    if (APPLE_TOUCH || this.audioCtx || !this.audio) return;
+    this.debug(`graph: made (element already played: ${this.unlocked})`);
     try {
       this.audioCtx = new AudioContext();
       const source = this.audioCtx.createMediaElementSource(this.audio);
@@ -159,10 +288,6 @@ export class TtsPlayer {
       this.audioCtx = null;
       this.analyser = null;
     }
-    this.audio.addEventListener("playing", this.onAudioPlaying);
-    this.audio.addEventListener("pause", this.onAudioPause);
-    this.audio.addEventListener("ended", this.onAudioEnded);
-    this.audio.addEventListener("error", this.onAudioError);
   }
 
   private playbackActive = false;
@@ -170,6 +295,16 @@ export class TtsPlayer {
   private handlePlaybackStart(): void {
     if (this.playbackActive) return;
     this.playbackActive = true;
+    this.playStartedAt = performance.now();
+    this.peak = this.analyser ? 0 : -1;
+    if (this.analyser) {
+      const an = this.analyser;
+      const buf = new Uint8Array(an.fftSize);
+      this.peakTimer = window.setInterval(() => {
+        an.getByteTimeDomainData(buf);
+        for (const v of buf) this.peak = Math.max(this.peak, Math.abs(v - 128));
+      }, 100);
+    }
     // Resume context if it was suspended by browser autoplay policy.
     if (this.audioCtx && this.audioCtx.state === "suspended") {
       this.audioCtx.resume().catch(() => {});
@@ -180,10 +315,18 @@ export class TtsPlayer {
   private handlePlaybackEnd(): void {
     if (!this.playbackActive) return;
     this.playbackActive = false;
-    if (this.playingUrl) {
-      URL.revokeObjectURL(this.playingUrl);
-      this.playingUrl = null;
+    if (this.peakTimer !== null) { clearInterval(this.peakTimer); this.peakTimer = null; }
+    // Only trouble is reported: a clip cut off at once, or one the
+    // analyser heard as silence.
+    const secs = (performance.now() - this.playStartedAt) / 1000;
+    if (secs < 0.5 || (this.peak === 0 && secs > 0.5)) {
+      this.debug(`played ${secs.toFixed(1)} s to t=${this.audio?.currentTime.toFixed(1) ?? "?"}, `
+        + `peak ${this.peak < 0 ? "n/a (no graph)" : this.peak}, context ${this.audioCtx?.state ?? "none"}`);
     }
+    // The clip's URL is NOT revoked here: the element may still be loading
+    // it (a refused play that will be retried), and a URL revoked mid-load
+    // is "media error 4". It goes when the next clip replaces it, or on
+    // dispose().
     void this._releaseWakeLock();
     try { this.onPlaybackEnd?.(); } catch (e) { console.warn(e); }
   }
@@ -206,37 +349,105 @@ export class TtsPlayer {
     try { await wakeLock.release(); } catch {}
   }
 
-  private playBlob(blob: Blob): void {
+  private playBlob(item: Queued): void {
     this.ensureWebAudio();
     if (!this.audio) return;
-    if (this.playingUrl) URL.revokeObjectURL(this.playingUrl);
-    this.playingUrl = URL.createObjectURL(blob);
-    this.audio.src = this.playingUrl;
-
-    // Web Audio: an AudioContext created lazily (i.e. not inside a user
-    // gesture handler) starts in 'suspended' state on Chrome/Edge. While
-    // suspended, audio routed through MediaElementSource → AnalyserNode →
-    // destination produces no sound. resume() is fine here because there
-    // HAS been a user gesture (login, session pick, or the TTS toggle)
-    // earlier in this tab — autoplay policy permits resume() after any
-    // gesture in the page.
-    if (this.audioCtx && this.audioCtx.state === "suspended") {
-      this.audioCtx.resume().catch((e) =>
-        console.warn("tts: ctx resume failed:", e));
+    const ctx = this.audioCtx;
+    if (ctx && ctx.state !== "running") {
+      // Suspended (Safari does that in the background): the element would
+      // "play" silence. Outside a tap Safari won't resume it, so give it a
+      // moment and otherwise wait for a tap.
+      this.starting = true;
+      ctx.resume().catch(() => {});
+      window.setTimeout(() => {
+        this.starting = false;
+        if (this.muted) return;
+        if (ctx.state === "running") this.startPlayback(item);
+        else this.blockUntilTap(item, `context ${ctx.state}`);
+      }, 250);
+      return;
     }
+    this.startPlayback(item);
+  }
 
+  /** Play `blob` now, ahead of anything queued, muted or not: the voice
+   * test in Settings. On Safari only one audio element plays at a time,
+   * so the test must use this one, not its own. Settles with play(). */
+  playNow(blob: Blob): Promise<void> {
+    this.ensureWebAudio();
+    const a = this.audio;
+    if (!a) return Promise.reject(new Error("no audio element"));
+    if (!a.paused) { try { a.pause(); } catch {} }
+    this.setBlocked(false);
+    return new Promise((resolve, reject) => {
+      this.startPlayback({ blob, at: Date.now() }, { resolve, reject });
+    });
+  }
+
+  private startPlayback(item: Queued,
+                        settle?: { resolve: () => void; reject: (e: unknown) => void }): void {
+    const audio = this.audio;
+    if (!audio) return;
+    // New source first, then let the old URL go (the element has dropped it).
+    const old = this.playingUrl;
+    this.playingUrl = URL.createObjectURL(item.blob);
+    audio.src = this.playingUrl;
+    if (old) URL.revokeObjectURL(old);
     // Acquire BEFORE play() so the screen doesn't dim during a long
     // sentence; release on every failure / end path below.
     void this._acquireWakeLock();
-    this.audio.play().catch((err) => {
-      console.warn("tts: playback failed:", err);
+    this.playPending = true;
+    const seq = ++this.playSeq;
+    const fail = (err: unknown) => {
+      this.playPending = false;
       // play() rejection means "playing" will never fire, so
       // handlePlaybackStart was never called and the wake-lock would
       // otherwise leak. Force-release symmetrically.
       void this._releaseWakeLock();
       this.handlePlaybackEnd();
+      if (settle) { settle.reject(err); return; }
+      if ((err as DOMException)?.name === "NotAllowedError") {
+        // Autoplay refused: keep it for the next tap rather than lose it.
+        this.blockUntilTap(item, "play() refused");
+        return;
+      }
+      console.warn("tts: playback failed:", err);
       this.pumpQueue();
-    });
+    };
+    const attempt = (again: boolean) => {
+      audio.play().then(() => {
+        if (seq !== this.playSeq) return;
+        this.playPending = false;
+        this.unlocked = true;
+        settle?.resolve();
+      }).catch((err) => {
+        if (seq !== this.playSeq) { settle?.reject(err); return; }
+        const e = err as DOMException;
+        this.debug(`play failed${again ? " again" : ""}: ${e?.name}: ${e?.message}`);
+        // The iPad aborts a play() made before its clip has loaded (the
+        // sound check, 2026-11-03: a new clip aborted, the same element
+        // played once loaded). The attempt still counts as the tap's
+        // permission, so play again once it has loaded.
+        if (!again && e?.name === "AbortError") {
+          const retry = () => {
+            window.clearTimeout(giveUp);
+            if (seq === this.playSeq) attempt(true);
+          };
+          const giveUp = window.setTimeout(() => {
+            audio.removeEventListener("canplay", retry);
+            if (seq === this.playSeq) fail(err);
+          }, 4000);
+          if (audio.readyState >= HTMLMediaElement.HAVE_FUTURE_DATA) retry();
+          else {
+            audio.addEventListener("canplay", retry, { once: true });
+            try { audio.load(); } catch {}
+          }
+          return;
+        }
+        fail(err);
+      });
+    };
+    attempt(false);
   }
 
   /** Fetch a fresh synth of *text* from the server and enqueue it for
@@ -272,7 +483,7 @@ export class TtsPlayer {
     // still be queued and play as soon as they unmute, which feels
     // like the mute button "didn't work".
     if (this.muted) return;
-    this.queue.push(blob);
+    this.queue.push({ blob, at: Date.now() });
     this.pumpQueue();
   }
 
@@ -283,6 +494,10 @@ export class TtsPlayer {
    * interrupted stream can't bleed into a later utterance.
    */
   dispose(): void {
+    for (const g of GESTURES) {
+      document.removeEventListener(g, this.onGesture, { capture: true });
+    }
+    this.onBlockedChange = null;
     this.current = [];
     this.queue = [];
     this.discardCurrentUtterance = true;

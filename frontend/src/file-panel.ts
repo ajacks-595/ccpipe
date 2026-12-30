@@ -14,11 +14,29 @@
 // they're operating on.
 //
 // Hits the /api/fs/* endpoints for list + read + write + upload +
-// download + rename + delete + mkdir. Inline editor is a plain
-// <textarea> for v1 (UTF-8, ≤1 MB enforced server-side).
+// download + rename + delete + mkdir. The editor is CodeMirror
+// (code-view.ts, loaded when it opens): colours by language, Tab indents
+// the way the file does (UTF-8, ≤1 MB enforced server-side).
 
 import { apiJson } from "./api";
-import { CLOSE_SVG, FOLDER_SVG, KEBAB_SVG } from "./icons";
+import { h } from "./dom";
+import { fileKind, fmtSize, kindIcon } from "./file-kinds";
+import type { CodeView, IndentStyle } from "./code-view";
+import {
+  CLOSE_SVG, EYE_SVG, FOLDER_SVG, ICON_FOLDER, ICON_INDENT, ICON_OUTDENT, ICON_REFRESH, ICON_UPLOAD,
+  ICON_WHITESPACE, ICON_WRAP, ICON_X, KEBAB_SVG, iconNode,
+} from "./icons";
+import { inlineChoice, inlinePrompt } from "./inline-prompt";
+import { clearFinished, downloadFile, onTransfers, uploadFiles, type Transfer } from "./transfers";
+import { mdViewUrl } from "./view-url";
+
+// Matches Markdown files for the "view rendered" affordances.
+const MARKDOWN_RE = /\.(md|markdown)$/i;
+
+/** Open the rendered-Markdown viewer for *absPath* in a new tab. */
+function openMarkdownView(absPath: string, root?: string): void {
+  window.open(mdViewUrl(absPath, root), "_blank", "noopener");
+}
 
 const LS_WIDTH_KEY = "ccpipe.filePanelWidth";
 const DEFAULT_WIDTH_PX = 480;
@@ -36,6 +54,7 @@ function loadStoredWidth(): number {
   return DEFAULT_WIDTH_PX;
 }
 
+
 function saveStoredWidth(px: number): void {
   try { localStorage.setItem(LS_WIDTH_KEY, String(Math.round(px))); } catch {}
 }
@@ -51,13 +70,6 @@ type FsListResponse = {
 };
 
 // apiJson moved to ./api.ts (shared with session-picker, settings, etc.)
-
-function fmtSize(n: number): string {
-  if (n < 1024) return `${n} B`;
-  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
-  if (n < 1024 * 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
-  return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
-}
 
 function fmtTime(unix: number): string {
   const d = new Date(unix * 1000);
@@ -200,9 +212,11 @@ export function openFilePanel(parent: HTMLElement, opts: OpenFilePanelOptions = 
 
   const uploadLabel = document.createElement("label");
   uploadLabel.className = "btn btn--primary file-panel__upload";
-  uploadLabel.innerHTML = `<span>upload</span>`;
+  uploadLabel.append(iconNode(ICON_UPLOAD), h("span", "", "upload"));
+  uploadLabel.title = "Upload files here (or drop them on the panel)";
   const uploadInput = document.createElement("input");
   uploadInput.type = "file";
+  uploadInput.multiple = true;
   uploadInput.hidden = true;
   uploadLabel.append(uploadInput);
 
@@ -214,13 +228,28 @@ export function openFilePanel(parent: HTMLElement, opts: OpenFilePanelOptions = 
   const statusEl = document.createElement("div");
   statusEl.className = "file-panel__status";
 
-  toolbar.append(uploadLabel, mkdirBtn, statusEl);
+  // Download the folder being shown as a .zip.
+  const zipBtn = document.createElement("button");
+  zipBtn.type = "button";
+  zipBtn.className = "btn btn--ghost";
+  zipBtn.title = "Download this folder as a .zip";
+  zipBtn.innerHTML = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12"/><path d="M7 10l5 5 5-5"/><path d="M5 21h14"/></svg><span>zip</span>`;
+
+  toolbar.append(uploadLabel, mkdirBtn, zipBtn, statusEl);
+
+  // ── Transfers (uploads / downloads in progress) ───────────────────
+  const transfersEl = h("div", "file-panel__transfers");
+  transfersEl.hidden = true;
 
   // ── Listing ────────────────────────────────────────────────────────
   const list = document.createElement("div");
   list.className = "file-panel__list";
 
-  sheet.append(head, pathBar, toolbar, list);
+  // Shown while files are dragged over the panel.
+  const dropHint = h("div", "file-panel__drop", "drop to upload here");
+  dropHint.hidden = true;
+
+  sheet.append(head, pathBar, toolbar, transfersEl, list, dropHint);
   shell.append(backdrop, sheet);
   parent.append(shell);
 
@@ -230,7 +259,8 @@ export function openFilePanel(parent: HTMLElement, opts: OpenFilePanelOptions = 
   // it's almost certainly outside the jail, but the next /api/fs/list
   // 403 surfaces in the status line rather than silently failing.
   let currentPath = opts.initialPath ?? "/";
-  let uploadLimitMb = 50;
+  let currentEntries: FsEntry[] = [];
+  let uploadLimitMb = 500;
 
   const setStatus = (msg: string, isError = false) => {
     statusEl.textContent = msg;
@@ -239,11 +269,14 @@ export function openFilePanel(parent: HTMLElement, opts: OpenFilePanelOptions = 
 
   const dismiss = () => {
     shell.remove();
+    unsubTransfers();
     document.removeEventListener("keydown", onKey);
     document.removeEventListener("click", onDocClick);
     opts.onClose?.();
   };
   const onKey = (e: KeyboardEvent) => {
+    // The viewer and editor, open over the panel, handle their own Escape.
+    if (e.defaultPrevented || document.querySelector(".file-viewer, .file-editor")) return;
     if (e.key === "Escape") {
       e.preventDefault();
       dismiss();
@@ -255,7 +288,7 @@ export function openFilePanel(parent: HTMLElement, opts: OpenFilePanelOptions = 
   // server's limit and the user sees the failure before transferring
   // megabytes that will be rejected anyway.
   void apiJson<{ upload_limit_mb: number }>("/api/fs/config").then((r) => {
-    uploadLimitMb = r.upload_limit_mb || 50;
+    uploadLimitMb = r.upload_limit_mb || 500;
   }).catch(() => { /* keep default */ });
 
   const reload = async (path?: string) => {
@@ -265,6 +298,7 @@ export function openFilePanel(parent: HTMLElement, opts: OpenFilePanelOptions = 
       const data = await apiJson<FsListResponse>(
         `/api/fs/list?path=${encodeURIComponent(path ?? currentPath)}&files=1&show_hidden=1`);
       currentPath = data.path;
+      currentEntries = data.entries;
       pathInput.value = data.path;
       upBtn.disabled = data.parent === null;
       renderEntries(data.entries);
@@ -297,7 +331,7 @@ export function openFilePanel(parent: HTMLElement, opts: OpenFilePanelOptions = 
     main.className = "file-panel__row__main";
     const icon = document.createElement("span");
     icon.className = "file-panel__row__icon";
-    icon.textContent = entry.type === "dir" ? "▸" : "·";
+    icon.append(iconNode(entry.type === "dir" ? ICON_FOLDER : kindIcon(entry.name)));
     const name = document.createElement("span");
     name.className = "file-panel__row__name";
     name.textContent = entry.name;
@@ -326,22 +360,27 @@ export function openFilePanel(parent: HTMLElement, opts: OpenFilePanelOptions = 
 
     const fullPath = joinPath(currentPath, entry.name);
 
-    if (entry.type === "file") {
-      menu.append(menuItem("edit", () => {
+    if (entry.type === "dir") {
+      menu.append(menuItem("download .zip", () => {
         closeMenu();
-        openEditor(fullPath);
+        void downloadZip(fullPath, entry.name);
       }));
+    }
+    if (entry.type === "file") {
+      menu.append(menuItem("view", () => {
+        closeMenu();
+        void viewFile(entry.name);
+      }));
+      const kind = fileKind(entry.name);
+      if (kind === "text" || kind === "markdown") {
+        menu.append(menuItem("edit", () => {
+          closeMenu();
+          openEditor(fullPath, opts.initialPath);
+        }));
+      }
       menu.append(menuItem("download", () => {
         closeMenu();
-        // Download via an anchor so the browser uses the
-        // Content-Disposition filename from the server.
-        const a = document.createElement("a");
-        a.href = `/api/fs/download?path=${encodeURIComponent(fullPath)}`;
-        a.download = entry.name;
-        a.style.display = "none";
-        document.body.append(a);
-        a.click();
-        setTimeout(() => a.remove(), 0);
+        downloadFile(fullPath, entry.name, entry.size);
       }));
     }
     menu.append(menuItem("rename", () => {
@@ -399,11 +438,68 @@ export function openFilePanel(parent: HTMLElement, opts: OpenFilePanelOptions = 
 
     main.addEventListener("click", () => {
       if (entry.type === "dir") reload(fullPath);
-      else openEditor(fullPath);
+      else void viewFile(entry.name);
     });
 
     row.append(main, meta, actions);
     return row;
+  };
+
+  /** Open the viewer on *name*, stepping through this folder's files. */
+  const viewFile = async (name: string): Promise<void> => {
+    const files = currentEntries
+      .filter((e): e is Extract<FsEntry, { type: "file" }> => e.type === "file")
+      .map((e) => ({ name: e.name, path: joinPath(currentPath, e.name), size: e.size, mtime: e.mtime }));
+    const index = files.findIndex((f) => f.name === name);
+    if (index < 0) return;
+    const { openFileViewer } = await import("./file-viewer");
+    openFileViewer({
+      files, index, root: opts.initialPath,
+      edit: (f, closed) => openEditor(f.path, opts.initialPath, closed),
+      download: (f) => downloadFile(f.path, f.name, f.size),
+    });
+  };
+
+  /** Size the folder first ("120 files, 4.2 MB"), let the user include
+   *  hidden files (.git, .venv, …) or not, then download it as a .zip. */
+  const downloadZip = async (path: string, name: string): Promise<void> => {
+    setStatus(`sizing ${name}…`);
+    let s: {
+      name: string; files: number; bytes: number;
+      hidden_files: number; hidden_bytes: number; truncated: boolean;
+    };
+    try {
+      s = await apiJson(`/api/fs/dir-summary?path=${encodeURIComponent(path)}`);
+    } catch (err) {
+      setStatus(`zip failed: ${(err as Error).message}`, true);
+      return;
+    }
+    setStatus("");
+    const zipName = `${s.name || name}.zip`;
+    if (s.files === 0 && s.hidden_files === 0) {
+      setStatus(`${name} has no files to download`);
+      return;
+    }
+    const more = s.truncated ? "+" : "";
+    const count = (n: number, b: number): string =>
+      `${n.toLocaleString()}${more} file${n === 1 ? "" : "s"}, ${fmtSize(b)}${more}`;
+    const choices = s.files > 0 ? ["Download"] : [];
+    let detail = s.files > 0 ? count(s.files, s.bytes) : "Only hidden files in here.";
+    if (s.hidden_files > 0) {
+      choices.push("Include hidden files");
+      detail += ` · hidden files (.git etc.): ${count(s.hidden_files, s.hidden_bytes)}`;
+    }
+    const pick = await inlineChoice(`Download ${zipName}?`, choices, detail);
+    if (pick === null) return;
+    const hidden = choices[pick] === "Include hidden files" ? 1 : 0;
+    const a = document.createElement("a");
+    a.href = `/api/fs/download-zip?path=${encodeURIComponent(path)}&hidden=${hidden}`;
+    a.download = zipName;
+    a.style.display = "none";
+    document.body.append(a);
+    a.click();
+    setTimeout(() => a.remove(), 0);
+    setStatus(`downloading ${zipName}…`);
   };
 
   const menuItem = (label: string, onClick: () => void): HTMLElement => {
@@ -416,7 +512,7 @@ export function openFilePanel(parent: HTMLElement, opts: OpenFilePanelOptions = 
   };
 
   const promptRename = async (currentName: string, srcPath: string) => {
-    const newName = window.prompt(`Rename "${currentName}" to:`, currentName);
+    const newName = await inlinePrompt(`Rename "${currentName}" to:`, currentName);
     if (!newName || newName === currentName) return;
     if (newName.includes("/")) {
       setStatus("name cannot contain '/'", true);
@@ -434,44 +530,91 @@ export function openFilePanel(parent: HTMLElement, opts: OpenFilePanelOptions = 
     }
   };
 
-  // Upload — PUT raw bytes against /api/fs/upload?path=…
-  uploadInput.addEventListener("change", async () => {
-    const file = uploadInput.files?.[0];
-    if (!file) return;
-    if (file.size > uploadLimitMb * 1024 * 1024) {
-      setStatus(`file exceeds upload limit (${uploadLimitMb} MB)`, true);
-      uploadInput.value = "";
-      return;
+  // Upload: any number of files, in resumable pieces (transfers.ts).
+  const startUploads = async (picked: File[]): Promise<void> => {
+    const dir = currentPath;
+    let files = picked;
+    const tooBig = files.filter((f) => f.size > uploadLimitMb * 1024 * 1024);
+    if (tooBig.length) {
+      setStatus(`over the ${uploadLimitMb} MB upload limit, skipped: ${tooBig.map((f) => f.name).join(", ")}`, true);
+      files = files.filter((f) => !tooBig.includes(f));
     }
-    const target = joinPath(currentPath, file.name);
-    setStatus(`uploading ${file.name} (${fmtSize(file.size)})…`);
-    try {
-      const res = await fetch(
-        `/api/fs/upload?path=${encodeURIComponent(target)}`,
-        {
-          method: "POST",
-          credentials: "same-origin",
-          headers: {
-            "X-Requested-By": "ccpipe",
-            "Content-Type": file.type || "application/octet-stream",
-          },
-          body: file,
-        });
-      if (!res.ok) {
-        const d = await res.json().catch(() => ({}));
-        throw new Error(d.detail || `status ${res.status}`);
+    const here = new Set(currentEntries.filter((e) => e.type === "file").map((e) => e.name));
+    const clash = files.filter((f) => here.has(f.name));
+    if (clash.length) {
+      const pick = await inlineChoice(
+        clash.length === 1 ? `${clash[0].name} is already here` : `${clash.length} of these files are already here`,
+        ["Replace", clash.length === files.length ? "Cancel" : "Skip them"],
+        clash.length === 1 ? "" : clash.map((f) => f.name).join(", ").slice(0, 400));
+      if (pick === null) return;
+      if (pick === 1) files = files.filter((f) => !here.has(f.name));
+    }
+    if (files.length) uploadFiles(dir, files);
+  };
+  uploadInput.addEventListener("change", () => {
+    const files = [...(uploadInput.files ?? [])];
+    uploadInput.value = "";
+    if (files.length) void startUploads(files);
+  });
+
+  // Drag and drop onto the panel.
+  let dragDepth = 0;
+  const hasFiles = (e: DragEvent): boolean => !!e.dataTransfer && [...e.dataTransfer.types].includes("Files");
+  sheet.addEventListener("dragenter", (e) => {
+    if (!hasFiles(e)) return;
+    e.preventDefault();
+    dragDepth++;
+    dropHint.hidden = false;
+  });
+  sheet.addEventListener("dragover", (e) => {
+    if (!hasFiles(e)) return;
+    e.preventDefault();
+    e.dataTransfer!.dropEffect = "copy";
+  });
+  sheet.addEventListener("dragleave", (e) => {
+    if (!hasFiles(e)) return;
+    dragDepth = Math.max(0, dragDepth - 1);
+    if (dragDepth === 0) dropHint.hidden = true;
+  });
+  sheet.addEventListener("drop", (e) => {
+    if (!hasFiles(e)) return;
+    e.preventDefault();
+    dragDepth = 0;
+    dropHint.hidden = true;
+    const items = [...(e.dataTransfer!.items ?? [])];
+    const folders = items.filter((it) => it.webkitGetAsEntry?.()?.isDirectory).length;
+    const files = items
+      .filter((it) => it.kind === "file" && !it.webkitGetAsEntry?.()?.isDirectory)
+      .map((it) => it.getAsFile())
+      .filter((f): f is File => f !== null);
+    if (folders) setStatus(`folders aren't uploaded (${folders} skipped): zip them first`, true);
+    if (files.length) void startUploads(files);
+  });
+
+  // The transfer list, and a refresh when an upload lands in this folder.
+  const seenDone = new Set<number>();
+  let refreshTimer: number | null = null;
+  const unsubTransfers = onTransfers((ts) => {
+    renderTransfers(transfersEl, ts);
+    for (const t of ts) {
+      if (t.state !== "done" || seenDone.has(t.id)) continue;
+      seenDone.add(t.id);
+      const dir = t.path.slice(0, t.path.lastIndexOf("/")) || "/";
+      if (t.kind === "upload" && dir === currentPath.replace(/\/+$/, "")) {
+        if (refreshTimer !== null) clearTimeout(refreshTimer);
+        refreshTimer = window.setTimeout(() => { refreshTimer = null; void reload(); }, 300);
       }
-      await reload();
-    } catch (err) {
-      setStatus(`upload failed: ${(err as Error).message}`, true);
-    } finally {
-      uploadInput.value = "";
     }
   });
 
   // New dir
+  zipBtn.addEventListener("click", () => {
+    const name = currentPath.replace(/\/+$/, "").split("/").pop() || "files";
+    void downloadZip(currentPath, name);
+  });
+
   mkdirBtn.addEventListener("click", async () => {
-    const name = window.prompt("new directory name:");
+    const name = await inlinePrompt("New directory name:");
     if (!name || name.includes("/")) return;
     const target = joinPath(currentPath, name);
     try {
@@ -519,6 +662,71 @@ export function openFilePanel(parent: HTMLElement, opts: OpenFilePanelOptions = 
   void reload();
 }
 
+// ─── Transfer list ──────────────────────────────────────────────────
+
+function fmtRate(bps: number): string {
+  return bps > 0 ? `${fmtSize(Math.round(bps))}/s` : "";
+}
+
+/** The uploads and downloads (transfers.ts), newest first, with progress,
+ * what's going on when a link is bad, and cancel / retry. */
+function renderTransfers(box: HTMLElement, ts: readonly Transfer[]): void {
+  box.hidden = ts.length === 0;
+  box.replaceChildren();
+  if (!ts.length) return;
+  const head = h("div", "file-panel__transfers-head");
+  const live = ts.filter((t) => t.state === "queued" || t.state === "running" || t.state === "retrying").length;
+  head.append(h("span", "", live ? `${live} transfer${live === 1 ? "" : "s"} running` : "transfers"));
+  if (ts.some((t) => t.state === "done" || t.state === "cancelled")) {
+    const clear = h("button", "btn btn--ghost file-panel__transfers-clear", "clear finished");
+    clear.type = "button";
+    clear.addEventListener("click", () => clearFinished());
+    head.append(clear);
+  }
+  box.append(head);
+  for (const t of [...ts].reverse()) {
+    const row = h("div", `file-panel__transfer file-panel__transfer--${t.state}`);
+    const top = h("div", "file-panel__transfer-top");
+    const arrow = h("span", "file-panel__transfer-dir", t.kind === "upload" ? "↑" : "↓");
+    const name = h("span", "file-panel__transfer-name", t.name);
+    name.title = t.path;
+    const pct = t.size > 0 ? Math.min(100, (t.done / t.size) * 100) : (t.state === "done" ? 100 : 0);
+    let what: string;
+    switch (t.state) {
+      case "queued": what = "waiting"; break;
+      case "done": what = `${fmtSize(t.size)} · done`; break;
+      case "cancelled": what = "cancelled"; break;
+      case "failed": what = `failed at ${fmtSize(t.done)}`; break;
+      default: what = `${fmtSize(t.done)} / ${fmtSize(t.size)}${t.rate ? ` · ${fmtRate(t.rate)}` : ""}`;
+    }
+    const stat = h("span", "file-panel__transfer-stat", what);
+    top.append(arrow, name, stat);
+    if (t.state === "failed") {
+      const retry = h("button", "btn btn--ghost btn--icon file-panel__transfer-btn");
+      retry.type = "button";
+      retry.title = "Try again from where it stopped";
+      retry.append(iconNode(ICON_REFRESH));
+      retry.addEventListener("click", () => t.retry());
+      top.append(retry);
+    }
+    if (t.state === "queued" || t.state === "running" || t.state === "retrying" || t.state === "failed") {
+      const cancel = h("button", "btn btn--ghost btn--icon file-panel__transfer-btn");
+      cancel.type = "button";
+      cancel.title = "Cancel";
+      cancel.append(iconNode(ICON_X));
+      cancel.addEventListener("click", () => t.cancel());
+      top.append(cancel);
+    }
+    const bar = h("div", "file-panel__transfer-bar");
+    const fill = h("div", "file-panel__transfer-fill");
+    fill.style.width = `${pct.toFixed(1)}%`;
+    bar.append(fill);
+    row.append(top, bar);
+    if (t.note) row.append(h("div", "file-panel__transfer-note", t.note));
+    box.append(row);
+  }
+}
+
 // ─── Inline editor ──────────────────────────────────────────────────
 
 const LS_EDITOR_SIZE = "ccpipe.editorSize";
@@ -548,7 +756,8 @@ function saveEditorMaximised(v: boolean): void {
   try { localStorage.setItem(LS_EDITOR_MAX, v ? "1" : "0"); } catch {}
 }
 
-function openEditor(path: string): void {
+/** *onClosed* runs once the editor has closed (the viewer reloads). */
+function openEditor(path: string, root?: string, onClosed?: () => void): void {
   const overlay = document.createElement("div");
   overlay.className = "modal-overlay";
   overlay.setAttribute("role", "dialog");
@@ -599,12 +808,24 @@ function openEditor(path: string): void {
   closeBtn.type = "button";
   closeBtn.className = "btn btn--ghost btn--icon";
   closeBtn.innerHTML = CLOSE_SVG;
-  head.append(title, maxBtn, closeBtn);
+  // Markdown files get a "preview" eye that opens the rendered viewer in
+  // a new tab, so the edit pane and the rendered output sit side by side.
+  if (MARKDOWN_RE.test(path)) {
+    const previewBtn = document.createElement("button");
+    previewBtn.type = "button";
+    previewBtn.className = "btn btn--ghost btn--icon";
+    previewBtn.title = "Open rendered preview in a new tab";
+    previewBtn.insertAdjacentHTML("afterbegin", EYE_SVG);  // trusted static icon
+    previewBtn.addEventListener("click", () => openMarkdownView(path, root));
+    head.append(title, previewBtn, maxBtn, closeBtn);
+  } else {
+    head.append(title, maxBtn, closeBtn);
+  }
 
-  const textarea = document.createElement("textarea");
-  textarea.className = "file-editor__area";
-  textarea.spellcheck = false;
-  textarea.autocapitalize = "none";
+  // The code editor (CodeMirror, from code-view.ts) goes in here once
+  // the file and the editor's chunk have loaded.
+  const area = h("div", "file-editor__area");
+  area.append(h("div", "file-editor__loading", "loading…"));
 
   const foot = document.createElement("div");
   foot.className = "file-editor__foot";
@@ -614,7 +835,11 @@ function openEditor(path: string): void {
   saveBtn.type = "button";
   saveBtn.className = "btn btn--primary";
   saveBtn.textContent = "save";
-  foot.append(status, saveBtn);
+  saveBtn.disabled = true;
+  // Indentation and display controls, filled in once the file is in.
+  const tools = h("div", "file-editor__tools");
+  tools.hidden = true;
+  foot.append(status, tools, saveBtn);
 
   // Three drag affordances: a 24px corner handle (both axes), and
   // separate right-edge / bottom-edge strips for width-only and
@@ -632,14 +857,18 @@ function openEditor(path: string): void {
   const cornerHandle = mkHandle("file-editor__handle--corner",  "Resize editor");
   const rightHandle  = mkHandle("file-editor__handle--right",   "Resize width");
   const bottomHandle = mkHandle("file-editor__handle--bottom",  "Resize height");
-  sheet.append(head, textarea, foot, rightHandle, bottomHandle, cornerHandle);
+  sheet.append(head, area, foot, rightHandle, bottomHandle, cornerHandle);
   overlay.append(sheet);
   document.body.append(overlay);
 
   let dragStart = { x: 0, y: 0, w: 0, h: 0, axis: "both" as "both"|"w"|"h" };
   const clamp = () => ({
-    minW: 480,
-    minH: 320,
+    // Derive the minimums from the viewport so a 481–599px device (small
+    // tablet / large phone, below the editor's full-screen breakpoint
+    // but narrower than a hardcoded 480) can't be forced wider than its
+    // own screen.
+    minW: Math.min(480, Math.floor(window.innerWidth * 0.9)),
+    minH: Math.min(320, Math.floor(window.innerHeight * 0.9)),
     maxW: Math.floor(window.innerWidth * 0.98),
     maxH: Math.floor(window.innerHeight * 0.98),
   });
@@ -699,32 +928,78 @@ function openEditor(path: string): void {
   });
   ro.observe(sheet);
 
-  const dismiss = () => {
+  // Baseline for the dirty check — the content as loaded (and as last
+  // saved). The editor's text diverging from this means unsaved edits.
+  let editor: CodeView | null = null;
+  let closed = false;
+  const isDirty = (): boolean => editor !== null && editor.modified();
+
+  const dismiss = (force = false): void => {
+    // Guard against losing unsaved edits on close / Escape / backdrop.
+    if (!force && isDirty()
+        && !window.confirm("Discard unsaved changes?")) {
+      return;
+    }
+    closed = true;
     try { ro.disconnect(); } catch {}
+    document.removeEventListener("keydown", onKey);
+    editor?.destroy();
     overlay.remove();
+    onClosed?.();
   };
 
-  // Load
-  void apiJson<{ content: string; size: number }>(
-    `/api/fs/read?path=${encodeURIComponent(path)}`,
-  ).then((data) => {
-    textarea.value = data.content;
-    setStatus(`${fmtSize(data.size)} loaded`);
-    textarea.focus();
+  // Load the file and the editor together.
+  let loadedNote = "";
+  void Promise.all([
+    apiJson<{ content: string; size: number }>(`/api/fs/read?path=${encodeURIComponent(path)}`),
+    import("./code-view"),
+  ]).then(([data, cm]) => {
+    if (closed) return;
+    area.replaceChildren();
+    // "edited" while it differs from the file (undoing back clears it),
+    // checked a moment after typing stops.
+    let dirtyShown = false;
+    let dirtyTimer: number | undefined;
+    editor = cm.createCodeView({
+      parent: area, text: data.content, name: path,
+      onChange: () => {
+        window.clearTimeout(dirtyTimer);
+        dirtyTimer = window.setTimeout(() => {
+          const now = editor?.modified() ?? false;
+          if (now !== dirtyShown) { dirtyShown = now; setStatus(now ? "edited" : loadedNote); }
+        }, 200);
+      },
+    });
+    saveBtn.disabled = false;
+    const ed = editor;
+    loadedNote = [fmtSize(data.size), ed.lineEnding === "CRLF" ? "CRLF" : "", ed.bom ? "BOM" : ""]
+      .filter(Boolean).join(" · ");
+    setStatus(loadedNote);
+    void ed.language.then((lang) => {
+      if (lang && !dirtyShown) setStatus(`${lang} · ${loadedNote}`);
+      if (lang) loadedNote = `${lang} · ${loadedNote}`;
+    });
+    buildEditorTools(tools, ed, cm);
+    tools.hidden = false;
+    ed.focus();
   }).catch((err) => {
+    area.replaceChildren();
     setStatus(`load failed: ${(err as Error).message}`, true);
   });
 
   saveBtn.addEventListener("click", async () => {
+    if (!editor) return;
     setStatus("saving…");
     saveBtn.disabled = true;
     try {
+      const justSaved = editor.text();
       await apiJson("/api/fs/write", {
         method: "POST",
-        body: JSON.stringify({ path, content: textarea.value }),
+        body: JSON.stringify({ path, content: justSaved }),
       });
+      editor.markSaved();              // no longer dirty
       setStatus("saved");
-      setTimeout(dismiss, 700);
+      setTimeout(() => dismiss(true), 700);
     } catch (err) {
       setStatus(`save failed: ${(err as Error).message}`, true);
     } finally {
@@ -732,16 +1007,128 @@ function openEditor(path: string): void {
     }
   });
 
-  closeBtn.addEventListener("click", dismiss);
-  const onKey = (e: KeyboardEvent) => {
+  closeBtn.addEventListener("click", () => dismiss());
+  function onKey(e: KeyboardEvent): void {
+    // The editor's own Escape (closing its search bar) comes first.
+    if (e.defaultPrevented) return;
     if (e.key === "Escape") {
       e.preventDefault();
+      // dismiss() removes this listener itself once it actually closes;
+      // don't remove it here or a cancelled discard-confirm would leave
+      // Escape dead for the rest of the session.
       dismiss();
-      document.removeEventListener("keydown", onKey);
     } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
       e.preventDefault();
       saveBtn.click();
     }
-  };
+  }
   document.addEventListener("keydown", onKey);
+}
+
+type CodeViewModule = typeof import("./code-view");
+
+/** A footer button that doesn't take focus (or the on-screen keyboard)
+ * from the editor. A touch acts on pointerup, since cancelling
+ * touchstart (what keeps the focus) also cancels its click. */
+function toolButton(svg: string, label: string, act: () => void, cls = ""): HTMLButtonElement {
+  const b = h("button", `btn btn--ghost btn--icon file-editor__tool ${cls}`.trim());
+  b.type = "button";
+  b.title = label;
+  b.setAttribute("aria-label", label);
+  b.append(iconNode(svg));
+  let touchedAt = 0;
+  b.addEventListener("mousedown", (e) => e.preventDefault());
+  b.addEventListener("touchstart", (e) => e.preventDefault(), { passive: false });
+  b.addEventListener("pointerup", (e) => {
+    if (e.pointerType === "mouse") return;
+    touchedAt = performance.now();
+    act();
+  });
+  b.addEventListener("click", () => { if (performance.now() - touchedAt > 600) act(); });
+  return b;
+}
+
+function toolSelect(label: string, options: [string, string][], value: string): HTMLSelectElement {
+  const s = h("select", "select file-editor__select");
+  s.title = label;
+  s.setAttribute("aria-label", label);
+  for (const [v, text] of options) {
+    const o = h("option", "", text);
+    o.value = v;
+    s.append(o);
+  }
+  s.value = value;
+  return s;
+}
+
+/** The editor footer's controls: what Tab inserts (and re-indenting the
+ * file to match), how wide a tab is, showing tabs and spaces, wrapping,
+ * and on a touch screen, whose keyboard has no Tab key, indent and
+ * outdent buttons. */
+function buildEditorTools(box: HTMLElement, ed: CodeView, cm: CodeViewModule): void {
+  const prefs = cm.loadPrefs();
+  const outBtn = toolButton(ICON_OUTDENT, "Outdent (Shift+Tab)", () => ed.indentLess(), "file-editor__tool--touch");
+  const inBtn = toolButton(ICON_INDENT, "Indent (Tab)", () => ed.indentMore(), "file-editor__tool--touch");
+
+  const key = (s: IndentStyle): string => (s.tabs ? "tabs" : `s${s.size}`);
+  const sizes = [...cm.INDENT_SIZES];
+  if (!ed.indent.tabs && !sizes.includes(ed.indent.size)) sizes.push(ed.indent.size);
+  const indentSel = toolSelect("What Tab inserts", [
+    ["tabs", "tabs"], ...sizes.sort((a, b) => a - b).map((n): [string, string] => [`s${n}`, `${n} spaces`]),
+  ], key(ed.indent));
+  const parse = (v: string): IndentStyle => (v === "tabs" ? { tabs: true, size: 4 } : { tabs: false, size: Number(v.slice(1)) });
+
+  // Shown when the file is indented differently from what Tab inserts.
+  const convertBtn = h("button", "btn btn--ghost file-editor__convert");
+  convertBtn.type = "button";
+  let fileIndent = ed.detected;
+  const showConvert = (): void => {
+    const want = ed.indent;
+    convertBtn.hidden = !fileIndent || cm.sameIndent(fileIndent, want);
+    convertBtn.textContent = `convert to ${cm.indentLabel(want)}`;
+    convertBtn.title = fileIndent
+      ? `Re-indent the whole file with ${cm.indentLabel(want)} (it uses ${cm.indentLabel(fileIndent)})`
+      : "";
+  };
+  indentSel.addEventListener("change", () => {
+    const s = parse(indentSel.value);
+    ed.setIndent(s);
+    // A file with no indentation of its own: the choice is the default
+    // for the next such file.
+    if (!ed.detected) cm.savePrefs({ indent: s });
+    showConvert();
+  });
+  convertBtn.addEventListener("click", () => {
+    ed.reindent(ed.indent);
+    fileIndent = cm.detectIndent(ed.view.state.sliceDoc()) ?? ed.indent;
+    showConvert();
+    ed.focus();
+  });
+
+  const tabSel = toolSelect("How wide a tab is",
+    cm.TAB_WIDTHS.map((n): [string, string] => [String(n), `tab width ${n}`]), String(prefs.tabWidth));
+  tabSel.addEventListener("change", () => {
+    const n = Number(tabSel.value);
+    ed.setTabWidth(n);
+    cm.savePrefs({ tabWidth: n });
+  });
+
+  let whitespace = prefs.whitespace, wrap = prefs.wrap;
+  const wsBtn = toolButton(ICON_WHITESPACE, "Show tabs and spaces", () => {
+    whitespace = !whitespace;
+    ed.setWhitespace(whitespace);
+    cm.savePrefs({ whitespace });
+    wsBtn.setAttribute("aria-pressed", String(whitespace));
+  });
+  wsBtn.setAttribute("aria-pressed", String(whitespace));
+  const wrapBtn = toolButton(ICON_WRAP, "Wrap long lines", () => {
+    wrap = !wrap;
+    ed.setWrap(wrap);
+    cm.savePrefs({ wrap });
+    wrapBtn.setAttribute("aria-pressed", String(wrap));
+  });
+  wrapBtn.setAttribute("aria-pressed", String(wrap));
+
+  showConvert();
+  box.replaceChildren(outBtn, inBtn, indentSel, convertBtn, tabSel, wsBtn, wrapBtn);
 }

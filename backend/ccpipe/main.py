@@ -7,21 +7,26 @@ and the lifespan that starts/stops the long-lived background services
 """
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import logging
 import os
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, Request, WebSocket
+from fastapi import FastAPI, HTTPException, Request, WebSocket
 from fastapi.responses import PlainTextResponse, Response
 from starlette.middleware.sessions import SessionMiddleware
 
 from . import tmux
 from .auth import (
+    SESSION_MAX_AGE_S,
     authorize_websocket,
     behind_tls,
+    drop_bootstrap_password_env,
     get_credential,
     load_or_create_secret,
 )
+from . import drafts
 from .settings_patch import patch_keybindings_safe, patch_settings_safe, should_apply
 from .tmux_control import CONTROL_SESSION_NAME, control_client
 from .tmux_setup import apply_server_defaults
@@ -71,12 +76,15 @@ def _warn_if_tls_with_public_bind() -> None:
     bar = "─" * 64
     log.warning(bar)
     log.warning("  CCPIPE_BEHIND_TLS=1 — TLS is terminating at the reverse proxy.")
-    log.warning("  If uvicorn is bound to 0.0.0.0, ensure the backend HTTP")
-    log.warning("  listener is firewalled to the nginx host only. Otherwise a")
-    log.warning("  LAN attacker can hit ccpipe directly over plaintext HTTP")
-    log.warning("  and bypass TLS entirely.")
-    log.warning("  Suggested rule (ufw): ufw deny in on <iface> to any port 8080")
-    log.warning("                        ufw allow from <nginx-host> to any port 8080")
+    log.warning("  If uvicorn is bound to 0.0.0.0 or :: (which includes public")
+    log.warning("  IPv6), ensure the backend HTTP listener is firewalled to the")
+    log.warning("  proxy host only. Otherwise anyone who can route to it hits")
+    log.warning("  ccpipe directly over plaintext HTTP and bypasses TLS.")
+    log.warning("  ufw (first match wins — the allow must come first; IPV6=yes):")
+    log.warning("    ufw allow from <proxy-ipv4> to any port 8080 proto tcp")
+    log.warning("    ufw allow from <proxy-ipv6> to any port 8080 proto tcp")
+    log.warning("    ufw deny 8080/tcp")
+    log.warning("  See docs/deployment.md for an nftables equivalent.")
     log.warning(bar)
 
 
@@ -111,37 +119,12 @@ def _warn_if_tls_with_open_host_validation() -> None:
     log.warning(bar)
 
 
-async def _restore_sticky_sessions() -> None:
-    """Recreate any sticky session whose tmux side has vanished
-    (typically a fresh boot, or `tmux kill-server`). Idempotent —
-    sessions that already exist are skipped. Restore uses
-    ``claude --continue`` so claude itself picks up the most recent
-    conversation for the cwd; on claude exit we drop to an
-    interactive shell, same as freshly-created sessions."""
-    from . import sticky as _sticky
-    from . import tmux as _tmux
-    entries = _sticky.load()
-    if not entries:
-        return
-    restore_cmd = _sticky.build_restore_command()
-    for name, info in entries.items():
-        cwd = info.get("cwd")
-        if not cwd:
-            continue
-        try:
-            if await _tmux.session_exists(name):
-                continue
-            await _tmux.create_session(name, command=restore_cmd, cwd=cwd)
-            log.info("sticky: restored session %r in %s", name, cwd)
-        except Exception:
-            log.exception("sticky: failed to restore session %r", name)
-
-
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # Eagerly resolve (or generate + persist) credentials so the operator
     # can see them in the journal right away rather than on first login.
     get_credential()
+    drop_bootstrap_password_env()
     _warn_if_tls_with_public_bind()
     _warn_if_tls_with_open_host_validation()
     # Reset the login throttle on every app launch. Module-level state
@@ -150,12 +133,35 @@ async def lifespan(app: FastAPI):
     # 429 well before they should.
     from .routes.auth import reset_throttle_state
     reset_throttle_state()
+    # L1: bound the lifetime of the read-once initial_password.txt
+    # sidecar at 1 hour. Operators who follow the journal banner and
+    # run `shred -u` immediately are unaffected; this just caps the
+    # worst case for those who forget. The task is held for the
+    # lifespan and cancelled cleanly on shutdown.
+    from .auth import _autodelete_initial_password_sidecar
+    _sidecar_task = asyncio.create_task(_autodelete_initial_password_sidecar())
     if should_apply():
         patch_settings_safe()
         patch_keybindings_safe()
     await apply_server_defaults()
-    await _restore_sticky_sessions()
+    # At boot, start only the most recently used sessions (Settings →
+    # Sessions); the rest resume when opened. See lifecycle.py.
+    from . import lifecycle, sysstats
+    await lifecycle.boot_restore()
     await control_client.start()
+    # Resource sampling for the picker / session bar, and the idle-stop loop.
+    from .routes import fs_transfer
+    from . import archive, attention, claude_update, notify, plan_usage, priority
+    _background = [asyncio.create_task(sysstats.run()), asyncio.create_task(lifecycle.run()),
+                   asyncio.create_task(fs_transfer.sweep_loop()), asyncio.create_task(plan_usage.run()),
+                   # What needs you in every session, and push notifications.
+                   asyncio.create_task(attention.run()),
+                   # Background sessions' CPU share and memory limit.
+                   asyncio.create_task(priority.run()),
+                   # Sessions whose Claude is older than the installed one.
+                   asyncio.create_task(claude_update.run()),
+                   # Cold projects to the archive directory, nightly.
+                   asyncio.create_task(archive.run())]
     if os.environ.get("CCPIPE_TTS", "off").lower() in ("kokoro", "on", "1", "true"):
         tts_service.set_enabled(True)
         await tts_service.start()
@@ -164,8 +170,24 @@ async def lifespan(app: FastAPI):
     try:
         yield
     finally:
+        _sidecar_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await _sidecar_task
+        sysstats.stop()
+        for t in _background:
+            t.cancel()
+        for t in _background:
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await t
+        # Stop an archive or restore cleanly: its thread would otherwise keep
+        # this process from exiting until systemd kills it.
+        with contextlib.suppress(Exception):
+            await archive.shutdown()
+        await notify.stop()
         await tts_service.stop()
         await control_client.stop()
+        # Persist any composer-draft edits still inside the save debounce.
+        drafts.flush()
 
 
 # Disable the OpenAPI surface (/docs, /redoc, /openapi.json) by default
@@ -196,41 +218,149 @@ app.add_middleware(
     session_cookie="__Host-ccpipe_session" if _BEHIND_TLS else "ccpipe_session",
     same_site="lax",
     https_only=_BEHIND_TLS,
-    max_age=60 * 60 * 24 * 30,   # 30 days
+    # Idle timeout, not an absolute one: auth.touch_session() re-stamps
+    # the cookie hourly while it's in use. See SESSION_MAX_AGE_S.
+    max_age=SESSION_MAX_AGE_S,
 )
 if _BEHIND_TLS:
     from starlette.middleware.trustedhost import TrustedHostMiddleware
     allowed = [h.strip() for h in os.environ.get(
-        "CCPIPE_TRUSTED_HOSTS", "*").split(",") if h.strip()]
+        "CCPIPE_TRUSTED_HOSTS", "").split(",") if h.strip()]
+    # Fail CLOSED under TLS: an unset or wildcard host list means
+    # TrustedHostMiddleware accepts `Host: anything.attacker.example`,
+    # which enables Host-header / DNS-rebinding attacks against a
+    # TLS-fronted deployment. Rather than silently running wide open
+    # (the old `"*"` default), refuse to start so the operator pins the
+    # hostname. CCPIPE_ALLOW_WILDCARD_HOST=1 is an explicit escape hatch
+    # for the rare operator who really wants the wildcard.
+    if (not allowed) or ("*" in allowed):
+        if os.environ.get("CCPIPE_ALLOW_WILDCARD_HOST", "").strip().lower() in (
+            "1", "true", "yes", "on",
+        ):
+            allowed = ["*"]
+        else:
+            raise RuntimeError(
+                "CCPIPE_BEHIND_TLS=1 but CCPIPE_TRUSTED_HOSTS is unset or '*'. "
+                "Set it to your public hostname (e.g. "
+                "CCPIPE_TRUSTED_HOSTS=ccpipe.example.com) so the Host header is "
+                "validated, or set CCPIPE_ALLOW_WILDCARD_HOST=1 to opt into the "
+                "wildcard explicitly."
+            )
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=allowed)
 
 
-# ─── Pre-auth body-size cap (DoS hardening) ───────────────────────────────
-# Pass-2 review finding #9: a deeply nested JSON body (~6 KB, ~990 levels)
-# on POST /api/auth/login tripped an unhandled RecursionError → 500,
-# generated BEFORE the rate-limit check so it didn't even cost the
-# attacker their attempt budget. A realistic login body is <500 bytes;
-# anything above a few KB on this endpoint is an attack. Reject early
-# with 413 so the JSON parser never sees the payload.
-_AUTH_LOGIN_BODY_CAP = 4 * 1024  # 4 KiB — generous over any real body
-
+# L17: one-shot warning when X-Forwarded-Proto=https arrives but
+# CCPIPE_BEHIND_TLS isn't set. Cookies are missing `Secure` in that
+# state, and `__Host-` would be rejected by the browser too. Typo'd
+# env values (`CCPIPE_BEHIND_TLS=yess`) are the common cause — without
+# this nudge the misconfiguration is invisible until someone complains
+# logins don't stick.
+_https_mismatch_warned = False
 
 @app.middleware("http")
-async def _cap_auth_login_body(request: Request, call_next):
-    if request.method == "POST" and request.url.path == "/api/auth/login":
-        cl = request.headers.get("content-length")
-        if cl is not None:
-            try:
-                if int(cl) > _AUTH_LOGIN_BODY_CAP:
-                    return PlainTextResponse(
-                        "request body too large",
-                        status_code=413,
-                        headers={"Content-Type": "text/plain"},
-                    )
-            except ValueError:
-                # Malformed Content-Length — let the server reject it.
-                pass
+async def _warn_on_tls_misconfig(request: Request, call_next):
+    global _https_mismatch_warned
+    if (not _BEHIND_TLS) and (not _https_mismatch_warned):
+        if request.headers.get("x-forwarded-proto", "").lower() == "https":
+            _https_mismatch_warned = True
+            log.warning(
+                "TLS misconfig: request arrived with X-Forwarded-Proto=https "
+                "but CCPIPE_BEHIND_TLS is not set — session cookies are "
+                "missing Secure, the __Host- prefix is disabled, and "
+                "TrustedHostMiddleware is off. Set CCPIPE_BEHIND_TLS=1 in "
+                "the systemd unit if a reverse proxy is terminating TLS."
+            )
     return await call_next(request)
+
+
+# ─── Pre-auth request-body size cap (DoS hardening) ───────────────────────
+# FastAPI reads and json.loads-es a route's request body BEFORE that route's
+# dependencies (auth / CSRF) run, so without a cap an UNAUTHENTICATED request
+# can make the server ingest up to the proxy's client_max_body_size (64 MB)
+# and parse it before returning 401 — a pre-auth memory/CPU amplification
+# primitive and a slow-body connection-slot exhaustion primitive (pentest
+# pass-4 findings #22/#23). Originally only POST /api/auth/login was capped
+# (pass-2 #9, a deep-nested-JSON RecursionError→500); that one-off left every
+# other body-taking route exposed.
+#
+# This caps ALL body-taking routes by default and — crucially — counts bytes
+# AS THEY STREAM, not just the declared Content-Length, so a chunked or
+# Content-Length-spoofed body can't slip past (the old login cap, and the
+# obvious "generalise the Content-Length check" fix, are both bypassable that
+# way). Routes that legitimately carry large bodies get explicit higher caps;
+# `None` exempts a route that streams + caps itself.
+_DEFAULT_BODY_CAP = 64 * 1024                          # control-plane JSON
+_UPLOAD_PIECE_CAP = 16 * 1024 * 1024                   # = fs_transfer.CHUNK_MAX
+_BODY_CAPS: dict[str, int | None] = {
+    "/api/auth/login":     4 * 1024,                   # realistic body <500 B
+    "/api/fs/write":       4 * 1024 * 1024,            # 1 MiB editor limit + JSON-escape slack
+    "/api/fs/upload":      None,                       # streamed + capped by upload_limit_mb
+    "/api/debug/snapshot": 512 * 1024,                 # 256 KiB payload cap + envelope slack
+}
+
+
+def _body_cap_for(method: str, path: str) -> int | None:
+    if method not in ("POST", "PUT", "PATCH"):
+        return None
+    if method == "PUT" and path.startswith("/api/fs/uploads/"):
+        # One piece of a resumable upload (routes/fs_transfer.py), which
+        # also checks it against the upload's declared size.
+        return _UPLOAD_PIECE_CAP
+    return _BODY_CAPS.get(path, _DEFAULT_BODY_CAP)
+
+
+async def _send_413(send) -> None:
+    await send({
+        "type": "http.response.start",
+        "status": 413,
+        "headers": [(b"content-type", b"text/plain; charset=utf-8")],
+    })
+    await send({"type": "http.response.body", "body": b"request body too large"})
+
+
+class _BodyCapMiddleware:
+    """Pure-ASGI middleware enforcing a per-path request-body byte ceiling
+    before the route reads the body. Pure ASGI (not BaseHTTPMiddleware) so it
+    can wrap `receive` and count streamed bytes reliably."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        cap = _body_cap_for(scope.get("method", ""), scope.get("path", ""))
+        if cap is None:
+            return await self.app(scope, receive, send)
+        # Fast path: reject a declared-oversize body before reading anything.
+        for name, value in scope.get("headers") or ():
+            if name == b"content-length":
+                try:
+                    if int(value) > cap:
+                        return await _send_413(send)
+                except ValueError:
+                    pass
+                break
+        # Streaming guard: count actual bytes so chunked / spoofed
+        # Content-Length can't bypass the fast path. The body is read before
+        # any route emits a response, so raising HTTPException(413) here is
+        # rendered cleanly (FastAPI re-raises HTTPException; Starlette's
+        # exception handler turns it into the 413 response).
+        total = 0
+
+        async def capped_receive():
+            nonlocal total
+            message = await receive()
+            if message["type"] == "http.request":
+                total += len(message.get("body", b""))
+                if total > cap:
+                    raise HTTPException(status_code=413, detail="request body too large")
+            return message
+
+        await self.app(scope, capped_receive, send)
+
+
+app.add_middleware(_BodyCapMiddleware)
 
 
 # Belt-and-braces: if a payload ever slips past the size guard (chunked
@@ -279,19 +409,30 @@ async def _head_to_get(request: Request, call_next):
 async def _security_headers(request: Request, call_next):
     response = await call_next(request)
     headers = response.headers
-    # Tight CSP; the frontend is single-bundle, fonts come from Google
-    # (whitelisted), and audio data is delivered via WS rather than HTTP.
+    # Tight CSP; the frontend is single-bundle, ALL fonts are
+    # self-hosted under /fonts/ (see @font-face blocks in styles.css —
+    # the Google Fonts CDN allowance was dropped when the bundled
+    # terminal-font selector landed), and audio data is delivered via
+    # WS rather than HTTP.
     headers.setdefault("Content-Security-Policy", (
         "default-src 'self'; "
         "script-src 'self'; "
-        "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
-        "font-src 'self' https://fonts.gstatic.com; "
+        "style-src 'self' 'unsafe-inline'; "
+        "font-src 'self'; "
         "img-src 'self' data:; "
         "media-src 'self' blob:; "
         # 'self' in connect-src covers same-origin ws:/wss: under modern
         # CSP3; the wildcard scheme tokens were broader than needed and
         # let a compromised script connect anywhere.
         "connect-src 'self'; "
+        # Explicit fallbacks so a single mis-set default-src can't
+        # silently widen worker/manifest/object reach. object-src 'none'
+        # blocks <object>/<embed>/<applet> outright (no legitimate use
+        # in this app), and worker-src/manifest-src lock the
+        # AudioWorklet + PWA manifest to same-origin.
+        "worker-src 'self'; "
+        "manifest-src 'self'; "
+        "object-src 'none'; "
         "frame-ancestors 'none'; "
         "base-uri 'self'; "
         "form-action 'self'"
@@ -353,9 +494,15 @@ async def security_txt() -> PlainTextResponse:
 # ─── Route packages ───────────────────────────────────────────────────────
 from .routes.auth import router as _auth_router
 from .routes.debug import router as _debug_router
+from .routes.system import router as _system_router
+from .routes.archive import router as _archive_router
 from .routes.fs import router as _fs_router
+from .routes.fs_transfer import router as _fs_transfer_router
 from .routes.mic import router as _mic_router
+from .routes.notify import router as _notify_router
 from .routes.sessions import router as _sessions_router
+from .routes.prompts import router as _prompts_router
+from .routes.layouts import router as _layouts_router
 from .routes.static import mount_static, router as _static_router
 from .routes.tts import router as _tts_router
 
@@ -363,14 +510,21 @@ app.include_router(_auth_router)
 app.include_router(_tts_router)
 app.include_router(_mic_router)
 app.include_router(_sessions_router)
+app.include_router(_prompts_router)
+app.include_router(_notify_router)
+app.include_router(_layouts_router)
 app.include_router(_fs_router)
+app.include_router(_fs_transfer_router)
 app.include_router(_debug_router)
+app.include_router(_system_router)
+app.include_router(_archive_router)
 app.include_router(_static_router)
 mount_static(app)
 
 
 @app.websocket("/ws")
-async def ws(websocket: WebSocket, session: str, skip_history: int = 0) -> None:
+async def ws(websocket: WebSocket, session: str, skip_history: int = 0,
+             mode: str = "", tile: int = 0, reattach: int = 0) -> None:
     # ``skip_history`` is accepted but ignored — we always replay tmux's
     # current pane on every (re)connect so xterm's scrollback can't drift
     # from tmux's during a disconnect window. The frontend ``term.reset()``s
@@ -390,6 +544,10 @@ async def ws(websocket: WebSocket, session: str, skip_history: int = 0) -> None:
     if name == CONTROL_SESSION_NAME:
         await websocket.close(code=1008, reason="reserved session name")
         return
-    await handle_terminal_ws(websocket, name)
+    # mode=watch: a read-only tile that never resizes the session;
+    # tile=1: a secondary tile (no TTS / mic, never creates the session);
+    # reattach=1: a reconnect — never creates or resumes the session.
+    await handle_terminal_ws(websocket, name, watch=(mode == "watch"), tile=bool(tile),
+                             reattach=bool(reattach))
 
 

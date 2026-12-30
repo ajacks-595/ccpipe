@@ -10,12 +10,15 @@ Storage: ``~/.local/state/ccpipe/config.json`` (or
 """
 from __future__ import annotations
 
+import copy
 import json
 import logging
 import os
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
+
+from .paths import state_dir
 
 log = logging.getLogger(__name__)
 
@@ -24,7 +27,8 @@ CONFIG_FILE_ENV = "CCPIPE_CONFIG_FILE"
 
 # Allowed values for TtsConfig.scope. Controls how much of the
 # assistant's response goes to TTS. See ccpipe.tts._apply_scope.
-VALID_SCOPES = ("full", "last_paragraph", "last_sentence", "last_question", "off")
+VALID_SCOPES = ("full", "first_paragraph", "first_sentence", "last_paragraph",
+                "last_sentence", "last_question", "off")
 
 
 @dataclass
@@ -33,6 +37,9 @@ class TtsConfig:
     speech_rate: float = 1.0  # Kokoro 'speed' param; clamped 0.5..2.0
     enabled: bool = True       # default mute state; UI can override per-session
     scope: str = "last_paragraph"  # see VALID_SCOPES
+    # Also read the notes Claude writes between tool calls ("Now I'll run
+    # the tests."), not only the reply that ends its turn.
+    progress: bool = False
 
 
 @dataclass
@@ -41,7 +48,7 @@ class FsConfig:
     # Maximum size (megabytes) we'll accept for a single upload. Edit
     # this in ~/.local/state/ccpipe/config.json to change without a
     # restart. Hard floor of 1 MB so the inline editor still works.
-    upload_limit_mb: int = 50
+    upload_limit_mb: int = 500
 
 
 @dataclass
@@ -69,17 +76,159 @@ class MicConfig:
     max_recording_seconds: int = 60
 
 
+BOOT_MAX = 32                       # = tmux.MAX_SESSIONS
+IDLE_MAX_MIN = 30 * 24 * 60         # 30 days
+ARCHIVE_MAX_DAYS = 3650
+
+
+def _idle_minutes(v: Any, default: int) -> int:
+    """0 (never) or 15 min .. 30 days."""
+    try:
+        n = int(v)
+    except (TypeError, ValueError):
+        return default
+    return 0 if n <= 0 else max(15, min(IDLE_MAX_MIN, n))
+
+
+@dataclass
+class SessionsConfig:
+    """Session lifecycle, tunable from Settings → Sessions (lifecycle.py).
+
+      - ``boot_sticky`` / ``boot_other``: when the machine boots (tmux has
+        no sessions), start only this many of the most recently used sticky
+        / other sessions. The rest are listed as stopped and resume —
+        same conversation — when opened.
+      - ``idle_stop_other_min`` / ``idle_stop_sticky_min``: stop a session
+        once it has been completely idle this long (0 = never). Idle means
+        no terminal attached, no output or input, Claude not working, no
+        command / task running and no CPU use — see lifecycle.busy_reason.
+        Sticky sessions get the longer default.
+      - ``auto_update``: restart an idle session whose Claude is older
+        than the installed Claude Code, on the same conversation
+        (claude_update.py). Off by default: a restart ends anything that
+        lives only in the running Claude.
+    """
+    auto_update: bool = False
+    # Archiving (archive.py): move a project nobody has used for this many
+    # days to the archive directory; 0 = never. ``archive_folders``: also
+    # the folders next to the sessions' that have no session. The nightly
+    # pass runs in ``archive_hour`` (the host's clock).
+    archive_sticky_days: int = 0
+    archive_other_days: int = 0
+    archive_folders: bool = False
+    archive_hour: int = 2
+    boot_sticky: int = 5
+    boot_other: int = 0
+    idle_stop_other_min: int = 120
+    idle_stop_sticky_min: int = 1440
+
+    @classmethod
+    def from_dict(cls, d: Any) -> "SessionsConfig":
+        c = cls()
+        if not isinstance(d, dict):
+            return c
+        for k in ("boot_sticky", "boot_other"):
+            try:
+                setattr(c, k, max(0, min(BOOT_MAX, int(d.get(k, getattr(c, k))))))
+            except (TypeError, ValueError):
+                pass
+        c.auto_update = d.get("auto_update") is True
+        c.archive_folders = d.get("archive_folders") is True
+        for k, top in (("archive_sticky_days", ARCHIVE_MAX_DAYS), ("archive_other_days", ARCHIVE_MAX_DAYS),
+                       ("archive_hour", 23)):
+            try:
+                n = int(d.get(k, getattr(c, k)))
+            except (TypeError, ValueError):
+                continue
+            # Under a week is a slip of the finger, not a policy.
+            setattr(c, k, max(0, min(top, n)) if k == "archive_hour" else (0 if n <= 0 else max(7, min(top, n))))
+        c.idle_stop_other_min = _idle_minutes(d.get("idle_stop_other_min", c.idle_stop_other_min),
+                                              c.idle_stop_other_min)
+        c.idle_stop_sticky_min = _idle_minutes(d.get("idle_stop_sticky_min", c.idle_stop_sticky_min),
+                                               c.idle_stop_sticky_min)
+        return c
+
+
+@dataclass
+class PlanUsageConfig:
+    """The Claude subscription readout (plan_usage.py).
+
+      - ``enabled``: show it, and check ``/usage`` in the background.
+      - ``statusline``: start ccpipe's sessions with the status-line
+        recorder (``claude --settings``), for figures after every reply and
+        each session's context fill. It runs your own status-line command,
+        so Claude's footer is unchanged; with no status line of your own,
+        Claude draws no status row but, as with any status line, hides
+        most of its footer's key hints. Applies to sessions started after
+        the change.
+      - ``poll_minutes``: how often to check ``/usage`` while someone has
+        ccpipe open (5 .. 240). Its endpoint is rate limited; don't go low.
+    """
+    enabled: bool = True
+    statusline: bool = True
+    poll_minutes: int = 15
+
+    @classmethod
+    def from_dict(cls, d: Any) -> "PlanUsageConfig":
+        c = cls()
+        if not isinstance(d, dict):
+            return c
+        for k in ("enabled", "statusline"):
+            if isinstance(d.get(k), bool):
+                setattr(c, k, d[k])
+        try:
+            c.poll_minutes = max(5, min(240, int(d.get("poll_minutes", c.poll_minutes))))
+        except (TypeError, ValueError):
+            pass
+        return c
+
+
+PUSH_WAIT_MAX_S = 900
+
+
+@dataclass
+class NotifyConfig:
+    """Push notifications (notify.py), from Settings → Notifications. What
+    each device is told about is its own choice, kept with its
+    subscription; this is the server-wide part.
+
+      - ``push_wait_s``: when a ccpipe page is on screen on another device,
+        wait this long before pushing (0 .. 900 s), in case you answer it
+        there. With no page on screen anywhere, it's pushed straight away;
+        a device with a page on screen isn't pushed to at all (the page
+        shows it).
+    """
+    push_wait_s: int = 60
+
+    @classmethod
+    def from_dict(cls, d: Any) -> "NotifyConfig":
+        c = cls()
+        if not isinstance(d, dict):
+            return c
+        try:
+            c.push_wait_s = max(0, min(PUSH_WAIT_MAX_S, int(d.get("push_wait_s", c.push_wait_s))))
+        except (TypeError, ValueError):
+            pass
+        return c
+
+
 @dataclass
 class AppConfig:
     tts: TtsConfig = field(default_factory=TtsConfig)
     fs: FsConfig = field(default_factory=FsConfig)
     mic: MicConfig = field(default_factory=MicConfig)
+    sessions: SessionsConfig = field(default_factory=SessionsConfig)
+    plan_usage: PlanUsageConfig = field(default_factory=PlanUsageConfig)
+    notify: NotifyConfig = field(default_factory=NotifyConfig)
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "tts": asdict(self.tts),
             "fs": asdict(self.fs),
             "mic": asdict(self.mic),
+            "sessions": asdict(self.sessions),
+            "plan_usage": asdict(self.plan_usage),
+            "notify": asdict(self.notify),
         }
 
     @classmethod
@@ -100,6 +249,8 @@ class AppConfig:
         scope = tts_data.get("scope")
         if isinstance(scope, str) and scope in VALID_SCOPES:
             tts.scope = scope
+        if isinstance(tts_data.get("progress"), bool):
+            tts.progress = tts_data["progress"]
         fs_data = data.get("fs", {}) if isinstance(data, dict) else {}
         if not isinstance(fs_data, dict):
             fs_data = {}
@@ -131,12 +282,14 @@ class AppConfig:
                              mic.max_recording_seconds))))
         except (TypeError, ValueError):
             pass
-        return cls(tts=tts, fs=fs, mic=mic)
+        sessions = SessionsConfig.from_dict(data.get("sessions") if isinstance(data, dict) else None)
+        plan_usage = PlanUsageConfig.from_dict(data.get("plan_usage") if isinstance(data, dict) else None)
+        notify = NotifyConfig.from_dict(data.get("notify") if isinstance(data, dict) else None)
+        return cls(tts=tts, fs=fs, mic=mic, sessions=sessions, plan_usage=plan_usage,
+                   notify=notify)
 
 
-def _state_dir() -> Path:
-    base = os.environ.get("XDG_STATE_HOME") or str(Path.home() / ".local" / "state")
-    return Path(base) / "ccpipe"
+_state_dir = state_dir
 
 
 def _default_config_path() -> Path:
@@ -144,7 +297,9 @@ def _default_config_path() -> Path:
 
 
 def config_path() -> Path:
-    override = os.environ.get(CONFIG_FILE_ENV)
+    # L13: strip + treat empty string as unset (Path("") would silently
+    # resolve to cwd).
+    override = (os.environ.get(CONFIG_FILE_ENV) or "").strip() or None
     return Path(override) if override else _default_config_path()
 
 
@@ -174,8 +329,17 @@ def load() -> AppConfig:
     return _cache
 
 
+def load_for_edit() -> AppConfig:
+    """A private copy of the config to change and pass to ``save()``.
+    Editing ``load()``'s object directly changes the live settings even
+    when the save then fails — the file and the running app disagree until
+    a restart."""
+    return copy.deepcopy(load())
+
+
 def save(config: AppConfig) -> None:
-    """Atomic-replace persist. Updates the in-memory cache."""
+    """Atomic-replace persist. Updates the in-memory cache — only once the
+    file is written."""
     global _cache
     path = config_path()
     # Mirror auth._ensure_state_dir: tighten the state directory to 0700

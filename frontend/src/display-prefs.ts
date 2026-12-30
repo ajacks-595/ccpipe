@@ -2,16 +2,49 @@
 // localStorage so each browser/device has its own — these aren't worth
 // syncing through the server.
 
+import {
+  CursorInactiveStyle,
+  CursorStyle,
+  isKnownCursorColor,
+  isKnownCursorInactiveStyle,
+} from "./terminal-cursor";
+import { isKnownFontId } from "./terminal-fonts";
+
 const LS_KEY = "ccpipe.display.v1";
 
-export type CursorStyle = "bar" | "block" | "underline";
+export type { CursorStyle, CursorInactiveStyle };
 
 export interface DisplayPrefs {
-  fontSize: number;        // 11..22 px
+  fontSize: number;        // 8..22 px
   lineHeight: number;      // 1.0..1.6
   letterSpacing: number;   // 0..3 px
   cursorStyle: CursorStyle;
   cursorBlink: boolean;
+  // Inactive-cursor rendering (when the terminal element loses
+  // focus). xterm 5+ supports the "outline" hollow-block + "none"
+  // hide variants in addition to the bar/block/underline pair.
+  cursorInactiveStyle: CursorInactiveStyle;
+  // Stable id from CURSOR_COLORS (terminal-cursor.ts); resolved to
+  // a CSS colour by resolveCursorColor() before being handed to
+  // xterm's theme.cursor.
+  cursorColor: string;
+  // Bar-cursor thickness in pixels. xterm clamps higher values down
+  // to its cell width; 1-3 is the useful visible range.
+  cursorWidth: number;
+  // Terminal font is split desktop / mobile because what reads well
+  // on a 27" screen is rarely what reads well on a phone. The
+  // resolver in `terminal-fonts.ts` maps these ids onto the CSS
+  // font-family string xterm receives, and the same ids drive the
+  // two Settings → Display dropdowns. Defaults below pick a sane
+  // starting point per device class without forcing a download
+  // (system mono) on desktop, while preferring a legibility-tuned
+  // bundled font on mobile.
+  terminalFontDesktop: string;
+  terminalFontMobile: string;
+  // Draw the terminal with xterm's WebGL renderer (fast) or its plain
+  // DOM renderer. Per device: WebGL's glyph cache gets corrupted on some
+  // phones (see terminal.ts), so it can be switched off just there.
+  webgl: boolean;
 }
 
 export const DEFAULT_PREFS: DisplayPrefs = {
@@ -20,7 +53,21 @@ export const DEFAULT_PREFS: DisplayPrefs = {
   letterSpacing: 0,
   cursorStyle: "bar",
   cursorBlink: true,
+  cursorInactiveStyle: "outline",   // distinct from focused — easy to read
+  cursorColor: "amber",
+  cursorWidth: 1,
+  terminalFontDesktop: "system",
+  terminalFontMobile: "jetbrains-mono",
+  webgl: true,
 };
+
+// Canonical terminal font-size bounds. Used by BOTH the global clamp in
+// sanitize() and the per-session override below so a stored session
+// size can't fall outside the range the Settings slider can represent
+// (the two previously disagreed: 8..22 vs 8..32, so a stored 23-32
+// desynced from the slider).
+export const FONT_SIZE_MIN = 8;
+export const FONT_SIZE_MAX = 22;
 
 function clamp(n: number, lo: number, hi: number): number {
   return Math.min(hi, Math.max(lo, n));
@@ -28,13 +75,31 @@ function clamp(n: number, lo: number, hi: number): number {
 
 function sanitize(p: Partial<DisplayPrefs>): DisplayPrefs {
   return {
-    fontSize: clamp(Math.round(p.fontSize ?? DEFAULT_PREFS.fontSize), 11, 22),
+    fontSize: clamp(Math.round(p.fontSize ?? DEFAULT_PREFS.fontSize), FONT_SIZE_MIN, FONT_SIZE_MAX),
     lineHeight: clamp(Number(p.lineHeight ?? DEFAULT_PREFS.lineHeight), 1.0, 1.6),
     letterSpacing: clamp(Number(p.letterSpacing ?? DEFAULT_PREFS.letterSpacing), 0, 3),
     cursorStyle: (["bar", "block", "underline"] as const).includes(p.cursorStyle as CursorStyle)
       ? (p.cursorStyle as CursorStyle)
       : DEFAULT_PREFS.cursorStyle,
     cursorBlink: typeof p.cursorBlink === "boolean" ? p.cursorBlink : DEFAULT_PREFS.cursorBlink,
+    cursorInactiveStyle: isKnownCursorInactiveStyle(p.cursorInactiveStyle as string)
+      ? (p.cursorInactiveStyle as CursorInactiveStyle)
+      : DEFAULT_PREFS.cursorInactiveStyle,
+    cursorColor: isKnownCursorColor(p.cursorColor as string)
+      ? (p.cursorColor as string)
+      : DEFAULT_PREFS.cursorColor,
+    cursorWidth: clamp(
+      Math.round(Number(p.cursorWidth ?? DEFAULT_PREFS.cursorWidth)), 1, 3),
+    // Validate against the known font catalogue — an unknown id (e.g.
+    // a font we removed in a later version) falls back to the
+    // device-appropriate default rather than blanking the terminal.
+    terminalFontDesktop: isKnownFontId(p.terminalFontDesktop as string)
+      ? (p.terminalFontDesktop as string)
+      : DEFAULT_PREFS.terminalFontDesktop,
+    terminalFontMobile: isKnownFontId(p.terminalFontMobile as string)
+      ? (p.terminalFontMobile as string)
+      : DEFAULT_PREFS.terminalFontMobile,
+    webgl: typeof p.webgl === "boolean" ? p.webgl : DEFAULT_PREFS.webgl,
   };
 }
 
@@ -53,7 +118,7 @@ export function loadDisplayPrefs(session?: string): DisplayPrefs {
   if (session) {
     try {
       const sz = parseInt(localStorage.getItem(`ccpipe.fontSize.${session}`) ?? "", 10);
-      if (Number.isFinite(sz) && sz >= 8 && sz <= 32) base.fontSize = sz;
+      if (Number.isFinite(sz) && sz >= FONT_SIZE_MIN && sz <= FONT_SIZE_MAX) base.fontSize = sz;
     } catch {}
   }
   return base;
@@ -102,6 +167,37 @@ export function saveLastSession(name: string): void {
 
 export function clearLastSession(): void {
   try { localStorage.removeItem(LAST_SESSION_KEY); } catch {}
+}
+
+// A one-line message for the next session picker — why the terminal it
+// replaces closed ("work was stopped", "couldn't resume …"). Per tab.
+const PICKER_NOTICE_KEY = "ccpipe.picker.notice";
+
+export function setPickerNotice(msg: string): void {
+  try { sessionStorage.setItem(PICKER_NOTICE_KEY, msg); } catch { /* private mode */ }
+}
+
+export function takePickerNotice(): string | null {
+  try {
+    const v = sessionStorage.getItem(PICKER_NOTICE_KEY);
+    sessionStorage.removeItem(PICKER_NOTICE_KEY);
+    return v;
+  } catch { return null; }
+}
+
+// ─── Mic voice processing (per device) ─────────────────────────────────
+// Echo cancellation, noise suppression and auto gain on the mic. On unless
+// switched off on this device (Settings → voice input; see mic.ts for why
+// Firefox on Android might want it off).
+
+const MIC_PROCESSING_KEY = "ccpipe.mic.processing";
+
+export function loadMicProcessing(): boolean {
+  try { return localStorage.getItem(MIC_PROCESSING_KEY) !== "0"; } catch { return true; }
+}
+
+export function saveMicProcessing(on: boolean): void {
+  try { localStorage.setItem(MIC_PROCESSING_KEY, on ? "1" : "0"); } catch {}
 }
 
 // ─── TTS mute (per-tab affordance, but persisted) ──────────────────────

@@ -12,7 +12,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
 from .. import config as app_config
-from ..auth import AuthDep, CsrfDep
+from ..auth import AuthDep, CsrfDep, SameOriginDep
 
 log = logging.getLogger(__name__)
 router = APIRouter()
@@ -29,14 +29,14 @@ class MicConfigBody(BaseModel):
     max_recording_seconds: int | None = Field(default=None, ge=5, le=600)
 
 
-@router.get("/api/mic/config", dependencies=[AuthDep])
+@router.get("/api/mic/config", dependencies=[AuthDep, SameOriginDep])
 async def mic_config_get() -> dict[str, object]:
     return dict(app_config.load().to_dict()["mic"])
 
 
 @router.post("/api/mic/config", dependencies=[AuthDep, CsrfDep])
 async def mic_config_set(body: MicConfigBody) -> dict[str, object]:
-    cfg = app_config.load()
+    cfg = app_config.load_for_edit()
     if body.auto_stop_enabled is not None:
         cfg.mic.auto_stop_enabled = bool(body.auto_stop_enabled)
     if body.silence_ms is not None:

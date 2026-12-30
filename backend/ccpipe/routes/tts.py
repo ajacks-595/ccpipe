@@ -17,7 +17,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from .. import config as app_config
-from ..auth import AuthDep, CsrfDep
+from ..auth import AuthDep, CsrfDep, SameOriginDep
 
 log = logging.getLogger(__name__)
 router = APIRouter()
@@ -27,11 +27,33 @@ def _kokoro_url() -> str:
     return os.environ.get("CCPIPE_KOKORO_URL", "http://localhost:8880").rstrip("/")
 
 
+# Shared module-level client for the on-demand Kokoro POSTs. Lazily
+# constructed because httpx.AsyncClient requires a running event loop.
+# Without pooling, each /api/tts/speak (the replay-pill path) and
+# /api/tts/preview (the settings "Test" button) paid a fresh TCP +
+# TLS handshake; with a hot loopback Kokoro that's marginal cost,
+# but it's free to fix and the pool also means we honour Kokoro's
+# keep-alive properly. The streaming-TTS path inside TtsService
+# already has its own pooled client; this one covers only the
+# one-shot routes here.
+_shared_http: httpx.AsyncClient | None = None
+
+
+def _get_http() -> httpx.AsyncClient:
+    global _shared_http
+    if _shared_http is None or _shared_http.is_closed:
+        _shared_http = httpx.AsyncClient(
+            timeout=httpx.Timeout(connect=2.0, read=60.0, write=10.0, pool=2.0),
+        )
+    return _shared_http
+
+
 class TtsConfigBody(BaseModel):
     voice: str | None = None
     speech_rate: float | None = Field(default=None, ge=0.5, le=2.0)
     enabled: bool | None = None
     scope: str | None = None  # one of ccpipe.config.VALID_SCOPES
+    progress: bool | None = None
 
 
 class SpeakBody(BaseModel):
@@ -39,7 +61,7 @@ class SpeakBody(BaseModel):
     voice: str | None = None
 
 
-@router.get("/api/tts/voices", dependencies=[AuthDep])
+@router.get("/api/tts/voices", dependencies=[AuthDep, SameOriginDep])
 async def tts_voices() -> dict[str, list[str]]:
     """List Kokoro voice names. Returns an empty list if Kokoro is
     unreachable so the UI can render a graceful 'no voices available'."""
@@ -54,17 +76,27 @@ async def tts_voices() -> dict[str, list[str]]:
     voices = data.get("voices", []) if isinstance(data, dict) else data
     if not isinstance(voices, list):
         return {"voices": []}
-    return {"voices": [str(v) for v in voices if isinstance(v, str)]}
+    # Kokoro-FastAPI used to list plain names ("af_bella"); newer builds list
+    # objects ({"id": "af_bella", "name": …, "overall_grade": …}). Taking
+    # only strings turned the new format into "no voices — is Kokoro
+    # reachable?" with Kokoro up and speaking fine (2026-11-02).
+    names: list[str] = []
+    for v in voices:
+        if isinstance(v, dict):
+            v = v.get("id") or v.get("name")
+        if isinstance(v, str) and v and v not in names:
+            names.append(v)
+    return {"voices": names}
 
 
-@router.get("/api/tts/config", dependencies=[AuthDep])
+@router.get("/api/tts/config", dependencies=[AuthDep, SameOriginDep])
 async def tts_config_get() -> dict[str, object]:
     return dict(app_config.load().to_dict()["tts"])
 
 
 @router.post("/api/tts/config", dependencies=[AuthDep, CsrfDep])
 async def tts_config_set(body: TtsConfigBody) -> dict[str, object]:
-    cfg = app_config.load()
+    cfg = app_config.load_for_edit()
     if body.voice is not None:
         v = body.voice.strip()
         if v:
@@ -83,32 +115,32 @@ async def tts_config_set(body: TtsConfigBody) -> dict[str, object]:
                 status_code=400,
                 detail=f"invalid scope; one of {list(app_config.VALID_SCOPES)}",
             )
+    if body.progress is not None:
+        cfg.tts.progress = bool(body.progress)
     app_config.save(cfg)
     return dict(cfg.to_dict()["tts"])
 
 
-async def _open_kokoro_stream(payload: dict) -> tuple[httpx.AsyncClient, object, httpx.Response]:
-    """Open a streaming POST to Kokoro and return (client, stream_cm,
-    response) ready for the caller to iterate. Raises HTTPException on
-    failure so a Kokoro 5xx becomes a 502 BEFORE any StreamingResponse
-    headers reach the client."""
-    client = httpx.AsyncClient(timeout=httpx.Timeout(connect=2.0, read=60.0,
-                                                      write=10.0, pool=2.0))
+async def _open_kokoro_stream(payload: dict) -> tuple[object, httpx.Response]:
+    """Open a streaming POST to Kokoro and return (stream_cm, response)
+    ready for the caller to iterate. Uses the shared module-level
+    client so connections to Kokoro get pooled across replay/preview
+    calls. Raises HTTPException on failure so a Kokoro 5xx becomes a
+    502 BEFORE any StreamingResponse headers reach the client."""
+    client = _get_http()
     try:
         stream_cm = client.stream("POST", f"{_kokoro_url()}/v1/audio/speech",
                                     json=payload)
         resp = await stream_cm.__aenter__()
     except httpx.HTTPError as exc:
-        await client.aclose()
         raise HTTPException(status_code=502, detail=f"kokoro unreachable: {exc}")
     if resp.status_code != 200:
         await stream_cm.__aexit__(None, None, None)
-        await client.aclose()
         raise HTTPException(status_code=502, detail="kokoro error")
-    return client, stream_cm, resp
+    return stream_cm, resp
 
 
-def _stream_then_close(client: httpx.AsyncClient, stream_cm: object,
+def _stream_then_close(stream_cm: object,
                         resp: httpx.Response) -> StreamingResponse:
     async def stream():
         try:
@@ -116,9 +148,10 @@ def _stream_then_close(client: httpx.AsyncClient, stream_cm: object,
                 if chunk:
                     yield chunk
         finally:
+            # Close the per-request stream context — but NOT the shared
+            # client, which other requests are still using.
             try: await stream_cm.__aexit__(None, None, None)
             except Exception: pass
-            await client.aclose()
     return StreamingResponse(stream(), media_type="audio/mpeg")
 
 
@@ -141,12 +174,12 @@ async def tts_speak(body: SpeakBody) -> StreamingResponse:
         "speed": cfg.tts.speech_rate,
         "response_format": "mp3",
     }
-    client, stream_cm, resp = await _open_kokoro_stream(payload)
-    return _stream_then_close(client, stream_cm, resp)
+    stream_cm, resp = await _open_kokoro_stream(payload)
+    return _stream_then_close(stream_cm, resp)
 
 
-@router.get("/api/tts/preview", dependencies=[AuthDep])
-async def tts_preview(request: Request, voice: str,
+@router.get("/api/tts/preview", dependencies=[AuthDep, SameOriginDep])
+async def tts_preview(voice: str,
                        text: str = "Voice test, one two three.",
                        ) -> StreamingResponse:
     """Synthesize a short sample with the given voice and stream MP3
@@ -156,11 +189,7 @@ async def tts_preview(request: Request, voice: str,
     <audio>, etc., which would let a malicious page meter Kokoro work
     against the authenticated session. CsrfDep can't help (browsers
     don't send custom headers for such loads), so we rely on Fetch
-    Metadata: Sec-Fetch-Site must be same-origin. We deliberately
-    reject when it's absent to keep the gate strict."""
-    sfs = request.headers.get("sec-fetch-site", "").lower()
-    if sfs != "same-origin":
-        raise HTTPException(status_code=403, detail="cross-origin preview blocked")
+    Metadata — the shared SameOriginDep on the route."""
     if not voice or len(voice) > 64:
         raise HTTPException(status_code=400, detail="invalid voice")
     if len(text) > 200:
@@ -173,5 +202,5 @@ async def tts_preview(request: Request, voice: str,
         "speed": cfg.tts.speech_rate,
         "response_format": "mp3",
     }
-    client, stream_cm, resp = await _open_kokoro_stream(payload)
-    return _stream_then_close(client, stream_cm, resp)
+    stream_cm, resp = await _open_kokoro_stream(payload)
+    return _stream_then_close(stream_cm, resp)

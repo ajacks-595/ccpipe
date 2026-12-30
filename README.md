@@ -4,235 +4,133 @@
   <img src="docs/logo.svg" alt="ccpipe" width="160">
 </p>
 
-ccpipe is a web front-end for [Claude Code](https://claude.com/claude-code)
-sessions running in tmux. Install it on the workstation, server, or VM
-where you already run `claude` from a terminal; ccpipe attaches a
-browser tab to that same tmux session over a WebSocket.
+<p align="center">
+  <strong>Use Claude Code from anywhere, on any device, as easily as at your desk.</strong>
+</p>
 
-Real-world example: a headless dev VM in a homelab — no monitor, no
-soundcard, no microphone. SSH in once to start `claude` inside tmux,
-then `systemctl --user start ccpipe`. From then on, opening
-`https://your-host` on a phone or laptop gives you the live terminal:
-keystrokes, scrollback, `/voice` dictation, spoken replies. The VM
-needs no audio hardware — the microphone is a software-only Pulse
-pipe-source that ccpipe writes PCM into, and TTS plays back in the
-browser.
+ccpipe puts your [Claude Code](https://claude.com/claude-code) sessions
+in a browser. Install it on the machine where you already run `claude`
+in tmux, and your phone, tablet or laptop gets the same live terminal,
+plus what a terminal on a phone lacks: a prompt box, voice in and out,
+a file browser and an overview of every session.
 
-Terminal stack unchanged: tmux owns the session, xterm.js renders it,
-the unmodified `claude` CLI does the API work. ccpipe is the bridge in
-the middle.
-
-## What it looks like
-
-Mobile (PWA, installable to the home screen):
+Claude Code itself is unchanged. tmux owns the sessions, the unmodified
+`claude` CLI makes every API call, and ccpipe relays the terminal over a
+WebSocket. It suits a headless machine well: a homelab VM with no
+screen, soundcard or microphone works, because the microphone is a
+software one and speech plays in your browser.
 
 <table>
 <tr>
-<td align="center"><img src="docs/screenshots/Mobile-StartSession.jpg" width="220" alt="Mobile session picker"></td>
-<td align="center"><img src="docs/screenshots/Mobile-CreateSession.jpg" width="220" alt="New session dialog with directory browse"></td>
-<td align="center"><img src="docs/screenshots/Mobile-Session.jpg" width="220" alt="Live session with voice"></td>
+<td align="center"><img src="docs/screenshots/Mobile-StartSession.jpg" width="200" alt="The session list on a phone: online status and ping, a summary of running, working and stopped sessions, CPU, memory, disk and Claude plan cards, a filter box, sort and view controls, and session rows showing Claude's task, working or idle state, CPU, memory and disk with bars, and when each was opened and created"></td>
+<td align="center"><img src="docs/screenshots/Mobile-CreateSession.jpg" width="200" alt="The new session panel: a working directory with a browse button, three earlier Claude conversations from that directory to resume, each with its first prompt, age and a download button, and the session name"></td>
+<td align="center"><img src="docs/screenshots/Mobile-Session.jpg" width="200" alt="A live Claude Code session on a phone: the top bar with the back button, ping, four-bar status meter and toolbar icons, Claude's reply with a diff, the prompt box holding a draft, and the Esc / Tab / / / Ctrl / arrow key row"></td>
+<td align="center"><img src="docs/screenshots/Mobile-Status.jpg" width="200" alt="The status pop-up opened from the four-bar meter: a key naming the cpu, mem, disk and plan bars and their colours, CPU and memory graphs, disk use, the Claude plan's 5-hour, weekly and per-model meters with their reset times and pace ticks, usage credits, and this session's memory, CPU, project size and context fill"></td>
 </tr>
 <tr>
-<td align="center"><sub>Pick an existing tmux session…</sub></td>
-<td align="center"><sub>…or start a new one in any directory…</sub></td>
-<td align="center"><sub>…then drive it by keyboard or voice.</sub></td>
+<td align="center"><sub>Every session, running or stopped…</sub></td>
+<td align="center"><sub>…start one, or resume an earlier conversation…</sub></td>
+<td align="center"><sub>…then drive it by keyboard, prompt box or voice.</sub></td>
+<td align="center"><sub>Tap the meter for the machine's status.</sub></td>
 </tr>
 </table>
 
-Desktop:
+<p align="center">
+  <img src="docs/screenshots/Desktop-Tiles.png" width="720" alt="Four sessions on one screen: the main session with a git log and a split pane, a live tile showing a test run, and two watching tiles showing a web server's log and a system monitor">
+</p>
 
-<table>
-<tr>
-<td align="center"><img src="docs/screenshots/Desktop-Login.png" width="380" alt="Login screen"></td>
-<td align="center"><img src="docs/screenshots/Desktop-Display-Settings.png" width="380" alt="Display settings tab"></td>
-</tr>
-<tr>
-<td align="center"><sub>Login</sub></td>
-<td align="center"><sub>Display — font, line height, cursor</sub></td>
-</tr>
-<tr>
-<td align="center"><img src="docs/screenshots/Desktop-Voice-Settings.png" width="380" alt="Voice and voice-input settings"></td>
-<td align="center"><img src="docs/screenshots/Desktop-Account-Settings.png" width="380" alt="Account and two-factor settings"></td>
-</tr>
-<tr>
-<td align="center"><sub>Voice (TTS) + voice-input timings</sub></td>
-<td align="center"><sub>Account + two-factor (TOTP)</sub></td>
-</tr>
-</table>
+## Features
 
-## Architecture
+- **Every session in one list.** Running and stopped, with what Claude is
+  working on, whether it's busy, and each session's CPU, memory and disk.
+  A stopped session resumes its conversation with a tap, idle ones can
+  stop themselves to free memory, and one you leave working can run in
+  the background, giving way to the session you're in. Projects you
+  haven't touched for a while can move to another disk and come back
+  when opened.
+  [Sessions →](docs/guide/sessions.md)
+- **A terminal that works on a phone.** A key row for Esc, Tab, Ctrl and
+  the arrows, a prompt box whose drafts sync between devices, saved
+  prompts, copy on select, and reconnecting by itself. Install it to the
+  home screen as an app. [Using a session →](docs/guide/terminal.md)
+- **Several sessions at once.** Tiles side by side on an iPad or desktop,
+  and buttons for tmux windows and panes.
+  [Tiles →](docs/guide/sessions.md#tiles)
+- **Files.** Browse, upload and download (resumable, with folders as
+  .zip); view images, PDFs and media; edit code with colour for about 150
+  languages. Markdown renders live, with diagrams and maths.
+  [Files →](docs/guide/files.md)
+- **Conversation history.** The whole transcript, rendered, with the
+  commands Claude ran and the diffs of its edits, updating live.
+  [History →](docs/guide/files.md#conversation-history)
+- **Know when Claude needs you.** A question or permission prompt in
+  any session is marked on the session list, rung and named aloud
+  there and in the session you're in, and pushed to your phone or iPad
+  when ccpipe isn't on screen. Finished turns get a quieter mention.
+  [When Claude needs you →](docs/guide/notifications.md)
+- **Voice.** Dictate into Claude's `/voice`, hear replies read aloud, and
+  hear when Claude asks a question or needs permission.
+  [Voice →](docs/guide/voice.md)
+- **Status.** The machine's CPU, memory and disk, and how much of your
+  Claude plan you've used. Tap the ping for a graph of the connection's
+  round trips, its jitter and its reconnects.
+  [Status →](docs/guide/status.md) ·
+  [The connection →](docs/guide/status.md#the-connection)
+- **Secure sign-in.** Always on: a password, two-factor codes and
+  passkeys, in whatever combination you choose.
+  [Signing in →](docs/guide/account.md)
 
-ccpipe runs as a `systemd --user` service on the host. No Docker — the
-backend is tightly coupled to host state (tmux, `~/.claude`, project
-files, PulseAudio, mic pipe) and containerising it created more
-friction than it solved.
+## Getting started
 
-```
-[Browser] ──WSS── [nginx] ── [uvicorn (user service)]
-                                   │
-                                   ├── tmux client (talks to user's tmux server)
-                                   ├── /tmp/ccpipe_mic.pipe (Pulse pipe-source)
-                                   └── watches ~/.claude/projects/*.jsonl → Kokoro
-```
-
-## Prereqs
-
-- Python 3.11+
-- Node 20+ (frontend build only)
-- `tmux` on PATH
-- `claude` CLI installed and logged in (`claude` once interactively to
-  complete OAuth)
-- nginx or Caddy for TLS termination (sample in `nginx/ccpipe.conf`)
-- PulseAudio or PipeWire (only needed for voice)
-
-## Platform support
-
-The server side has been built for and tested on **Linux**. The
-browser client works on any modern browser (Linux, macOS, Windows,
-Android, iOS) — that side is OS-agnostic.
-
-| Target | Server-side status |
-|---|---|
-| Linux | Fully tested, this is what's actively used. |
-| Windows via WSL2 | Should work — see below. Not tested by the maintainer; reports welcome. |
-| Windows (native) | Not supported. Use WSL2 — a native port would have to replace systemd, the FIFO mic, PulseAudio, and the bash install script. |
-| macOS | Plausible but not yet wired up. Untested. PRs welcome — see below. |
-
-### Windows (via WSL2)
-
-Install WSL2 with a recent Linux distro from an elevated PowerShell:
-
-```powershell
-wsl --install                        # default Ubuntu
-# or: wsl --install -d Debian
-```
-
-Reboot, open the Linux shell, then follow the [Linux install steps](#install)
-inside it. WSL2 on current Windows builds supports `systemd --user`
-(may need `systemd=true` under `[boot]` in `/etc/wsl.conf`) and
-PulseAudio via WSLg. The browser on the Windows side connects to
-`http://localhost:8080` (port-forwarded from WSL2 by default) or
-whichever address you put behind a reverse proxy. Voice in/out across
-the WSLg audio boundary hasn't been verified end-to-end — if you try
-it, please report back.
-
-### macOS
-
-The Python backend itself should run unmodified. Two pieces of
-plumbing are Linux-specific and would need macOS equivalents:
-
-- **Service supervisor.** The two systemd unit templates
-  (`systemd/*.service.in`) need launchd plist twins, and
-  `scripts/install.sh` needs to detect the platform and render the
-  right pair.
-- **Virtual microphone.** PulseAudio's `module-pipe-source` doesn't
-  exist on CoreAudio. The likely path is
-  [BlackHole](https://github.com/ExistentialAudio/BlackHole) for the
-  virtual audio device plus a small bridge process that reads from
-  the FIFO (`/tmp/ccpipe_mic.pipe`) and writes 16 kHz mono Int16 PCM
-  into BlackHole's input — a few lines of `sox`/`ffmpeg`, or a small
-  Swift/Go helper.
-
-If you have a Mac and want this, please open a PR.
-
-## Install
-
-Install into the home directory of the user ccpipe should run as —
-it runs as a `systemd --user` service and needs read/write access to
-that user's `~/.claude`, tmux server, and Pulse socket. The conventional
-location is `~/.local/share/ccpipe` (under `$XDG_DATA_HOME`); the
-installer is path-independent and bakes whichever directory you clone
-into.
+You need a Linux machine (Windows via WSL2 should work; macOS is
+experimental) with Python 3.11+, Node 20.19+ or 22.12+, tmux, and the `claude` CLI
+installed and logged in.
 
 ```bash
-git clone https://github.com/<you>/ccpipe ~/.local/share/ccpipe
+git clone https://github.com/JameZUK/ccpipe ~/.local/share/ccpipe
 cd ~/.local/share/ccpipe
 scripts/install.sh
 ```
 
-The installer creates a self-contained Python venv under `backend/.venv`,
-builds the frontend bundle, renders the systemd unit templates with the
-current install location, and wires up the two `systemd --user` units.
-Idempotent: re-run to upgrade.
+The installer sets ccpipe up as a `systemd --user` service. It then
+prints the first password, which is also in
+`~/.local/state/ccpipe/initial_password.txt` (delete that file once
+you've read it). Open `http://<host>:8080` and sign in with your system
+username.
 
-Skip the systemd step on a dev box with `scripts/install.sh
---skip-units`. See [`docs/development.md`](docs/development.md) for a
-fully manual setup and the dev workflow.
+To use ccpipe away from home, put nginx or Caddy in front of it for
+HTTPS. The microphone, push notifications and passkeys need HTTPS too.
 
-> First-run gotcha: if `ccpipe-virtual-mic.service` fails because
-> `/tmp/ccpipe_mic.pipe` exists as a *directory* (leftover from a Docker
-> bind-mount in a previous install), clean it up with
-> `sudo rmdir /tmp/ccpipe_mic.pipe && systemctl --user restart
-> ccpipe-virtual-mic`.
+[Install](docs/install.md) has the requirements, platforms and updating;
+[Deployment](docs/deployment.md) covers HTTPS and the firewall.
 
-Check it's running:
+## Can I use it with a Claude subscription?
 
-```bash
-systemctl --user status ccpipe
-journalctl --user -u ccpipe -f
-curl http://127.0.0.1:8080/api/health    # should print {"status":"ok"}
-```
+ccpipe is a pure terminal relay. The unmodified `claude` binary makes
+every API call, so a Pro or Max subscription is used exactly as it is in
+your own terminal. ccpipe never contacts `api.anthropic.com`, and never
+reads your Claude login. Its plan-usage figures come from `claude`
+itself. See Anthropic's
+[legal and compliance notes](https://code.claude.com/docs/en/legal-and-compliance)
+and [SECURITY.md](SECURITY.md#claude-subscription-terms).
 
-Then grab the initial password and log in:
+## Documentation
 
-```bash
-cat ~/.local/state/ccpipe/initial_password.txt
-shred -u ~/.local/state/ccpipe/initial_password.txt   # after reading
-```
+- **User guide:** [Sessions](docs/guide/sessions.md) ·
+  [Using a session](docs/guide/terminal.md) ·
+  [When Claude needs you](docs/guide/notifications.md) ·
+  [Files](docs/guide/files.md) · [Voice](docs/guide/voice.md) ·
+  [Status](docs/guide/status.md) ·
+  [Signing in and settings](docs/guide/account.md)
+- **Running it:** [Install](docs/install.md) ·
+  [Deployment](docs/deployment.md) ·
+  [Configuration](docs/configuration.md) · [macOS](docs/macos.md)
+- **Security and development:** [Security policy](SECURITY.md) ·
+  [Threat model](docs/threat-model.md) ·
+  [Development](docs/development.md) · [Debugging](docs/debugging.md)
 
-## Putting it on the internet
+All of it is indexed in [docs/](docs/README.md).
 
-ccpipe runs HTTP only — terminate TLS in front of it with nginx or
-Caddy. See [`docs/deployment.md`](docs/deployment.md) for the full
-reverse-proxy + TLS + firewall recipe (off-host and same-host
-topologies, the `CCPIPE_BEHIND_TLS=1` drop-in, what `--proxy-headers`
-buys you, and the common gotchas).
+## Licence
 
-The short version: edit `nginx/ccpipe.conf`, install the bundled
-systemd drop-in template with `CCPIPE_BEHIND_TLS=1` and a tight
-`--forwarded-allow-ips=<your-proxy-IP>`, and firewall `:8080` to the
-proxy host.
-
-## More
-
-- [`docs/configuration.md`](docs/configuration.md) — env-var reference,
-  voice setup, voice-input timing knobs, where state lives.
-- [`docs/deployment.md`](docs/deployment.md) — reverse proxy, TLS, the
-  systemd drop-in, troubleshooting.
-- [`docs/development.md`](docs/development.md) — dev workflow, layout,
-  WebSocket protocol, tests.
-- [`docs/threat-model.md`](docs/threat-model.md) — design-level threat
-  model (post-pen-test).
-- [`SECURITY.md`](SECURITY.md) — reporting vulnerabilities.
-
-## Security / ToS notes
-
-- **Pure PTY relay.** Subscription OAuth (Pro/Max) is fine for personal
-  use **only** because the unmodified `claude` binary makes the API
-  calls — ccpipe never originates a request to `api.anthropic.com`.
-  See https://code.claude.com/docs/en/legal-and-compliance.
-- **Always-on auth.** Passwords are argon2id-hashed on disk; the
-  plaintext only ever exists in the read-once `initial_password.txt`
-  sidecar (`0400`). Optional TOTP under Settings → Account.
-- **Session hardening.** Signed session cookie with `Secure` +
-  `__Host-` prefix under `CCPIPE_BEHIND_TLS=1`; WebSocket Origin
-  allow-list; CSRF defence via `X-Requested-By: ccpipe`; per-WS pong
-  re-checks auth so credential changes close open sockets.
-- **Login throttling.** Per-IP 5/min + global 30/min sliding window
-  with a 1 s sleep on failure. No persistent banning — fail2ban reading
-  `journalctl --user -u ccpipe` is the conventional add-on.
-- **File panel scope.** `/api/fs/*` is jailed to `CCPIPE_FS_ROOT`
-  (default `$HOME`). The jail enforces `Path.is_relative_to(root)`
-  after symlink resolution, refuses non-regular files, and uses
-  `O_NOFOLLOW` on temp-file opens. Only ccpipe's own state dirs are
-  denylisted; `.ssh`, `.aws`, `.gnupg`, `.kube`, etc. remain reachable
-  because this is an admin tool.
-- **TTS reads your Claude transcripts.** Only run ccpipe on a host
-  where you trust everyone with access to those files.
-- **0.0.0.0 bind.** Required for an off-host proxy; firewall `:8080`
-  accordingly. The startup banner reminds you when `CCPIPE_BEHIND_TLS=1`
-  is set.
-
-Full design-level threat model in
-[`docs/threat-model.md`](docs/threat-model.md); vulnerability
-reporting in [`SECURITY.md`](SECURITY.md).
+[MIT](LICENSE).
