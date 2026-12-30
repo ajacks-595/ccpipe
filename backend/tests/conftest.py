@@ -77,3 +77,15 @@ def _no_claude_started(monkeypatch):
         await asyncio.Event().wait()
 
     monkeypatch.setattr(plan_usage, "run", idle)
+
+
+@pytest.fixture(autouse=True)
+def _no_control_client_tmux(monkeypatch):
+    """HTTP/auth TestClient runs must not spawn real `tmux -C` + `sleep infinity` daemons."""
+    from ccpipe.tmux_control import control_client
+
+    async def noop() -> None:
+        return None
+
+    monkeypatch.setattr(control_client, "start", noop)
+    monkeypatch.setattr(control_client, "stop", noop)

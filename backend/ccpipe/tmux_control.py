@@ -126,12 +126,17 @@ class TmuxControlClient:
             except ProcessLookupError:
                 pass
         if self._task is not None:
-            self._task.cancel()
+            task = self._task
+            task.cancel()
             try:
-                await self._task
-            except (asyncio.CancelledError, Exception):
+                await asyncio.wait_for(task, timeout=5.0)
+            except (asyncio.CancelledError, asyncio.TimeoutError, Exception):
                 pass
-            self._task = None
+            finally:
+                self._task = None
+                self._proc = None
+        else:
+            self._proc = None
 
     def subscribe(self, callback: EventCallback) -> _Subscription:
         sub = _Subscription(callback=callback, client=self)
@@ -174,29 +179,43 @@ class TmuxControlClient:
                 stderr=asyncio.subprocess.DEVNULL,
                 env=_tmux.tmux_env(),
             )
-            await checker.wait()
+            try:
+                await asyncio.wait_for(checker.wait(), timeout=5.0)
+            except BaseException:
+                with contextlib.suppress(ProcessLookupError):
+                    checker.kill()
+                with contextlib.suppress(asyncio.TimeoutError, Exception):
+                    await asyncio.wait_for(checker.wait(), timeout=2.0)
+                raise
         except FileNotFoundError:
             log.error("tmux binary not found on PATH")
             raise
         if checker.returncode != 0:
             try:
+                # Never attach PIPE to `tmux new-session -d`: the daemonised
+                # tmux server / sleep infinity can inherit the FD and hang
+                # communicate() indefinitely.
                 creator = await asyncio.create_subprocess_exec(
                     _tmux.TMUX_BIN, "new-session", "-d",
                     "-s", CONTROL_SESSION_NAME,
                     "sleep", "infinity",
                     stdout=asyncio.subprocess.DEVNULL,
-                    stderr=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.DEVNULL,
                     env=_tmux.tmux_env(),
                 )
-                _, stderr = await creator.communicate()
+                try:
+                    await asyncio.wait_for(creator.wait(), timeout=5.0)
+                except BaseException:
+                    with contextlib.suppress(ProcessLookupError):
+                        creator.kill()
+                    with contextlib.suppress(asyncio.TimeoutError, Exception):
+                        await asyncio.wait_for(creator.wait(), timeout=2.0)
+                    raise
             except FileNotFoundError:
                 log.error("tmux binary not found on PATH")
                 raise
             if creator.returncode != 0:
-                log.warning("tmux new-session for control client failed "
-                            "(rc=%s): %s",
-                            creator.returncode,
-                            stderr.decode(errors="replace").strip()[:300])
+                log.warning("tmux new-session for control client failed (rc=%s)", creator.returncode)
 
         proc = await asyncio.create_subprocess_exec(
             _tmux.TMUX_BIN, "-C", "attach-session", "-t", _tmux.session_target(CONTROL_SESSION_NAME),
@@ -249,6 +268,9 @@ class TmuxControlClient:
                 line = line_bytes.decode("utf-8", errors="replace").rstrip("\n")
                 await self._handle_line(line)
         finally:
+            if proc.stdin is not None and not proc.stdin.is_closing():
+                with contextlib.suppress(Exception):
+                    proc.stdin.close()
             try:
                 proc.terminate()
             except ProcessLookupError:

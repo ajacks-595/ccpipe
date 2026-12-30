@@ -93,3 +93,20 @@ async def test_double_cancel_is_safe():
     sub = client.subscribe(lambda e: asyncio.sleep(0))  # type: ignore[arg-type]
     sub.cancel()
     sub.cancel()  # should not raise
+
+
+async def test_stop_bounds_stuck_control_task():
+    client = TmuxControlClient()
+    stuck = asyncio.Event()
+
+    async def hang():
+        try:
+            await stuck.wait()
+        except asyncio.CancelledError:
+            await asyncio.sleep(0.05)
+            raise
+
+    client._task = asyncio.create_task(hang())
+    await asyncio.wait_for(client.stop(), timeout=1.0)
+    assert client._task is None
+    assert client._proc is None
